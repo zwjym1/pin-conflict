@@ -11,6 +11,12 @@ import type {
   PinConflictPresetPayload,
   PinRerouteResult,
 } from '../types/pinConflict';
+import { createCodeDrawer } from './codeDrawer';
+import {
+  createBenchState,
+  mountWorkbench,
+  type BenchHost,
+} from './workbench';
 
 const payload = payloadJson as unknown as PinConflictPresetPayload;
 const builtInCaps = payload.boardCapabilities;
@@ -65,6 +71,35 @@ const state: AppState = {
 };
 
 const app = document.getElementById('app') as HTMLDivElement;
+const benchState = createBenchState();
+
+/** 外部独立 5V 供电拓扑：把 >=150mA 的大电流外设从 3V3_LDO 切到 EXT_5V（与内核迁移阈值一致） */
+const EXT_POWER_MIGRATION_MA = 150;
+
+function effectiveConfig(): HardwareProjectConfig {
+  if (!benchState.extPower5V) return state.activeConfig;
+  return {
+    ...state.activeConfig,
+    signals: state.activeConfig.signals.map((signal) =>
+      signal.powerRail === '3V3_LDO' && signal.peakCurrentMa >= EXT_POWER_MIGRATION_MA
+        ? { ...signal, powerRail: 'EXT_5V' as const }
+        : signal,
+    ),
+  };
+}
+
+function recompute(): void {
+  state.result = reroutePins(effectiveConfig(), state.caps);
+}
+
+/** 切换数据源时回到默认断电接线状态，但保留终端历史 */
+function resetBenchPower(): void {
+  benchState.switchOn = false;
+  benchState.plugged = false;
+  benchState.selectedWire = null;
+  benchState.extPower5V = false;
+  benchState.lastPhase = 'off';
+}
 
 function escapeHtml(value: string | number): string {
   return String(value)
@@ -418,20 +453,27 @@ function render(): void {
       <h1>PinConflict</h1>
       ${customBadge}
       <span class="topbar-meta">${escapeHtml(caps.board)} · LDO ${caps.ldoSafeMa} mA · Wi-Fi TX ${caps.wifiTxPeakMa} mA · GPIO 耐压 ${caps.logicMaxV} V</span>
+      <button class="btn topbar-code-btn" type="button" data-action="open-code-drawer">代码体检舱</button>
     </header>
+    <div id="workbench-host"></div>
     <div class="layout">
       ${renderLeft()}
       ${renderMiddle()}
       ${renderRight()}
     </div>`;
+  const workbenchHost = document.getElementById('workbench-host');
+  if (workbenchHost) {
+    mountWorkbench(workbenchHost, benchHost, benchState);
+  }
 }
 
 function selectPreset(presetId: string): void {
   const preset = payload.presets.find((item) => item.presetId === presetId);
   if (!preset) return;
+  resetBenchPower();
   state.activeConfig = preset;
   state.caps = builtInCaps;
-  state.result = reroutePins(preset, builtInCaps);
+  recompute();
   state.sourceLabel = `预设 · ${preset.name}`;
   state.activePresetId = preset.presetId;
   state.isCustom = false;
@@ -446,9 +488,10 @@ async function compileBom(): Promise<void> {
     presetId: 'compiled_bom',
     name: '自然语言硬件清单',
   });
+  resetBenchPower();
   state.activeConfig = compiled.config;
   state.caps = builtInCaps;
-  state.result = reroutePins(compiled.config, builtInCaps);
+  recompute();
   state.sourceLabel = '自然语言硬件清单（零 Key 本地编译）';
   state.activePresetId = null;
   state.isCustom = false;
@@ -466,9 +509,10 @@ function importCustomBom(rawText: string): void {
     render();
     return;
   }
+  resetBenchPower();
   state.activeConfig = parsed.config;
   state.caps = parsed.capabilities;
-  state.result = reroutePins(parsed.config, parsed.capabilities);
+  recompute();
   state.sourceLabel = `自定义配置 · ${parsed.config.name}`;
   state.activePresetId = null;
   state.isCustom = true;
@@ -546,6 +590,62 @@ app.addEventListener('change', (event) => {
   }
 });
 
+const codeDrawer = createCodeDrawer({
+  getCaps: () => state.caps,
+  applyCodeConfig: (config, label) => {
+    resetBenchPower();
+    state.activeConfig = config;
+    state.caps = builtInCaps;
+    recompute();
+    state.sourceLabel = label;
+    state.activePresetId = null;
+    state.isCustom = false;
+    state.bomNotes = [];
+    state.bomFallback = null;
+    state.importErrors = [];
+    render();
+  },
+});
+
+const benchHost: BenchHost = {
+  getConfig: () => effectiveConfig(),
+  getCaps: () => state.caps,
+  getResult: () => state.result,
+  refresh: () => render(),
+  setWifiEnabled: (on) => {
+    state.activeConfig = { ...state.activeConfig, wifiEnabled: on };
+    recompute();
+    render();
+  },
+  assignSignalPin: (signalId, pin) => {
+    state.activeConfig = {
+      ...state.activeConfig,
+      signals: state.activeConfig.signals.map((signal) =>
+        signal.signalId === signalId ? { ...signal, assignedPin: pin } : signal,
+      ),
+    };
+    recompute();
+    render();
+  },
+  setExtPower: (on) => {
+    benchState.extPower5V = on;
+    recompute();
+    render();
+  },
+  applyReroute: () => {
+    if (state.result.unsat || !state.result.solved) {
+      render();
+      return;
+    }
+    state.activeConfig = state.result.reroutedConfig;
+    recompute();
+    render();
+  },
+  openCodeDrawer: () => {
+    codeDrawer.open();
+  },
+};
+
 app.addEventListener('click', (event) => {
   const target = (event.target as HTMLElement).closest<HTMLElement>('[data-action]');
   if (!target) return;
@@ -560,6 +660,8 @@ app.addEventListener('click', (event) => {
     void copyHeader(target as HTMLButtonElement);
   } else if (action === 'download') {
     downloadHeader();
+  } else if (action === 'open-code-drawer') {
+    codeDrawer.open();
   }
 });
 
