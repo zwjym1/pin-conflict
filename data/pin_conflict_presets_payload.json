@@ -1,0 +1,326 @@
+{
+  "project": "pin_conflict",
+  "kernel": "kernel_b",
+  "boardCapabilities": {
+    "board": "ESP32_DEVKITC_WROOM32",
+    "ldoSafeMa": 500,
+    "wifiTxPeakMa": 240,
+    "logicMaxV": 3.3,
+    "flashForbiddenPins": [
+      6,
+      7,
+      8,
+      9,
+      10,
+      11
+    ],
+    "inputOnlyPins": [
+      34,
+      35,
+      36,
+      39
+    ],
+    "strappingPins": {
+      "0": "BOOT mode strapping (must be HIGH on normal boot)",
+      "2": "Flashing strapping (must be LOW/floating during upload)",
+      "12": "MTDI flash voltage strapping (HIGH sets 1.8V flash -> boot failure!)",
+      "15": "MTDO boot log strapping"
+    },
+    "adc1Pins": [
+      32,
+      33,
+      34,
+      35,
+      36,
+      39
+    ],
+    "adc2Pins": [
+      0,
+      2,
+      4,
+      12,
+      13,
+      14,
+      15,
+      25,
+      26,
+      27
+    ],
+    "safeOutputPins": [
+      4,
+      13,
+      14,
+      16,
+      17,
+      18,
+      19,
+      21,
+      22,
+      23,
+      25,
+      26,
+      27,
+      32,
+      33
+    ]
+  },
+  "presets": [
+    {
+      "presetId": "preset_1",
+      "name": "智能宠物喂食器 (Wi-Fi+舵机+OLED+超声)",
+      "wifiEnabled": true,
+      "expectedConflictTypes": [
+        "INPUT_ONLY_OUTPUT",
+        "STRAPPING_PIN",
+        "WIFI_ADC2_CONFLICT",
+        "VOLTAGE_5V_BURN",
+        "LDO_OVERCURRENT"
+      ],
+      "signals": [
+        {
+          "signalId": "SERVO_PWM",
+          "macroName": "PIN_FEEDER_SERVO",
+          "peripheral": "SG90_Servo",
+          "mode": "PWM",
+          "assignedPin": 34,
+          "pwmFreqHz": 50,
+          "pwmTimer": 0,
+          "logicVoltageV": 3.3,
+          "powerRail": "3V3_LDO",
+          "peakCurrentMa": 450
+        },
+        {
+          "signalId": "OLED_SDA",
+          "macroName": "PIN_OLED_SDA",
+          "peripheral": "SSD1306_OLED",
+          "mode": "I2C_SDA",
+          "assignedPin": 12,
+          "pwmFreqHz": null,
+          "pwmTimer": null,
+          "logicVoltageV": 3.3,
+          "powerRail": "3V3_LDO",
+          "peakCurrentMa": 25
+        },
+        {
+          "signalId": "OLED_SCL",
+          "macroName": "PIN_OLED_SCL",
+          "peripheral": "SSD1306_OLED",
+          "mode": "I2C_SCL",
+          "assignedPin": 22,
+          "pwmFreqHz": null,
+          "pwmTimer": null,
+          "logicVoltageV": 3.3,
+          "powerRail": "3V3_LDO",
+          "peakCurrentMa": 0
+        },
+        {
+          "signalId": "BOWL_ADC",
+          "macroName": "PIN_BOWL_WEIGHT",
+          "peripheral": "Weight_Sensor",
+          "mode": "ADC",
+          "assignedPin": 14,
+          "pwmFreqHz": null,
+          "pwmTimer": null,
+          "logicVoltageV": 3.3,
+          "powerRail": "3V3_LDO",
+          "peakCurrentMa": 15
+        },
+        {
+          "signalId": "TRIG_OUT",
+          "macroName": "PIN_SONAR_TRIG",
+          "peripheral": "HC_SR04",
+          "mode": "OUTPUT",
+          "assignedPin": 18,
+          "pwmFreqHz": null,
+          "pwmTimer": null,
+          "logicVoltageV": 3.3,
+          "powerRail": "EXT_5V",
+          "peakCurrentMa": 15
+        },
+        {
+          "signalId": "ECHO_IN",
+          "macroName": "PIN_SONAR_ECHO",
+          "peripheral": "HC_SR04",
+          "mode": "INPUT",
+          "assignedPin": 19,
+          "pwmFreqHz": null,
+          "pwmTimer": null,
+          "logicVoltageV": 5,
+          "powerRail": "EXT_5V",
+          "peakCurrentMa": 0
+        }
+      ]
+    },
+    {
+      "presetId": "preset_2",
+      "name": "物联网温室监控站 (Wi-Fi+风扇+蜂鸣器+土壤ADC)",
+      "wifiEnabled": true,
+      "expectedConflictTypes": [
+        "WIFI_ADC2_CONFLICT",
+        "PWM_TIMER_FREQ_COLLISION",
+        "FLASH_PIN_FORBIDDEN",
+        "STRAPPING_PIN"
+      ],
+      "signals": [
+        {
+          "signalId": "SOIL_ADC",
+          "macroName": "PIN_SOIL_MOISTURE",
+          "peripheral": "Soil_Sensor",
+          "mode": "ADC",
+          "assignedPin": 27,
+          "pwmFreqHz": null,
+          "pwmTimer": null,
+          "logicVoltageV": 3.3,
+          "powerRail": "3V3_LDO",
+          "peakCurrentMa": 10
+        },
+        {
+          "signalId": "FAN_PWM",
+          "macroName": "PIN_COOLING_FAN",
+          "peripheral": "PWM_Fan",
+          "mode": "PWM",
+          "assignedPin": 16,
+          "pwmFreqHz": 25000,
+          "pwmTimer": 0,
+          "logicVoltageV": 3.3,
+          "powerRail": "EXT_5V",
+          "peakCurrentMa": 200
+        },
+        {
+          "signalId": "BUZZER_PWM",
+          "macroName": "PIN_ALARM_BUZZER",
+          "peripheral": "Passive_Buzzer",
+          "mode": "PWM",
+          "assignedPin": 17,
+          "pwmFreqHz": 2000,
+          "pwmTimer": 0,
+          "logicVoltageV": 3.3,
+          "powerRail": "3V3_LDO",
+          "peakCurrentMa": 30
+        },
+        {
+          "signalId": "RELAY_CTRL",
+          "macroName": "PIN_PUMP_RELAY",
+          "peripheral": "Relay_5V",
+          "mode": "OUTPUT",
+          "assignedPin": 6,
+          "pwmFreqHz": null,
+          "pwmTimer": null,
+          "logicVoltageV": 3.3,
+          "powerRail": "EXT_5V",
+          "peakCurrentMa": 70
+        },
+        {
+          "signalId": "OLED_SDA",
+          "macroName": "PIN_OLED_SDA",
+          "peripheral": "SSD1306_OLED",
+          "mode": "I2C_SDA",
+          "assignedPin": 21,
+          "pwmFreqHz": null,
+          "pwmTimer": null,
+          "logicVoltageV": 3.3,
+          "powerRail": "3V3_LDO",
+          "peakCurrentMa": 25
+        },
+        {
+          "signalId": "OLED_SCL",
+          "macroName": "PIN_OLED_SCL",
+          "peripheral": "SSD1306_OLED",
+          "mode": "I2C_SCL",
+          "assignedPin": 0,
+          "pwmFreqHz": null,
+          "pwmTimer": null,
+          "logicVoltageV": 3.3,
+          "powerRail": "3V3_LDO",
+          "peakCurrentMa": 0
+        }
+      ]
+    },
+    {
+      "presetId": "preset_3",
+      "name": "桌面 AI 语音小车 (Wi-Fi+双电机+云台舵机+电量ADC)",
+      "wifiEnabled": true,
+      "expectedConflictTypes": [
+        "INPUT_ONLY_OUTPUT",
+        "PWM_TIMER_FREQ_COLLISION",
+        "WIFI_ADC2_CONFLICT",
+        "STRAPPING_PIN",
+        "LDO_OVERCURRENT"
+      ],
+      "signals": [
+        {
+          "signalId": "MOTOR_L",
+          "macroName": "PIN_MOTOR_L_PWM",
+          "peripheral": "DC_Motor_L",
+          "mode": "PWM",
+          "assignedPin": 35,
+          "pwmFreqHz": 20000,
+          "pwmTimer": 1,
+          "logicVoltageV": 3.3,
+          "powerRail": "EXT_5V",
+          "peakCurrentMa": 600
+        },
+        {
+          "signalId": "MOTOR_R",
+          "macroName": "PIN_MOTOR_R_PWM",
+          "peripheral": "DC_Motor_R",
+          "mode": "PWM",
+          "assignedPin": 25,
+          "pwmFreqHz": 20000,
+          "pwmTimer": 1,
+          "logicVoltageV": 3.3,
+          "powerRail": "EXT_5V",
+          "peakCurrentMa": 600
+        },
+        {
+          "signalId": "PAN_SERVO",
+          "macroName": "PIN_PAN_SERVO",
+          "peripheral": "MG90S_Servo",
+          "mode": "PWM",
+          "assignedPin": 23,
+          "pwmFreqHz": 50,
+          "pwmTimer": 1,
+          "logicVoltageV": 3.3,
+          "powerRail": "3V3_LDO",
+          "peakCurrentMa": 350
+        },
+        {
+          "signalId": "BATT_ADC",
+          "macroName": "PIN_BATT_SENSE",
+          "peripheral": "Voltage_Divider",
+          "mode": "ADC",
+          "assignedPin": 26,
+          "pwmFreqHz": null,
+          "pwmTimer": null,
+          "logicVoltageV": 3.3,
+          "powerRail": "3V3_LDO",
+          "peakCurrentMa": 5
+        },
+        {
+          "signalId": "OLED_SDA",
+          "macroName": "PIN_OLED_SDA",
+          "peripheral": "SSD1306_OLED",
+          "mode": "I2C_SDA",
+          "assignedPin": 12,
+          "pwmFreqHz": null,
+          "pwmTimer": null,
+          "logicVoltageV": 3.3,
+          "powerRail": "3V3_LDO",
+          "peakCurrentMa": 25
+        },
+        {
+          "signalId": "OLED_SCL",
+          "macroName": "PIN_OLED_SCL",
+          "peripheral": "SSD1306_OLED",
+          "mode": "I2C_SCL",
+          "assignedPin": 22,
+          "pwmFreqHz": null,
+          "pwmTimer": null,
+          "logicVoltageV": 3.3,
+          "powerRail": "3V3_LDO",
+          "peakCurrentMa": 0
+        }
+      ]
+    }
+  ]
+}

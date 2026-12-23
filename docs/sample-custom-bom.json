@@ -1,0 +1,83 @@
+{
+  "presetId": "custom_env_node",
+  "name": "自定义环境监测节点 (舵机+OLED+土壤ADC+继电器+蜂鸣器)",
+  "wifiEnabled": true,
+  "boardCapabilities": {
+    "board": "ESP32_CUSTOM_ENV_NODE",
+    "ldoSafeMa": 480
+  },
+  "signals": [
+    {
+      "signalId": "SERVO_PWM",
+      "macroName": "PIN_CUSTOM_SERVO",
+      "peripheral": "SG90_Servo",
+      "mode": "PWM",
+      "assignedPin": 34,
+      "pwmFreqHz": 50,
+      "pwmTimer": 0,
+      "logicVoltageV": 3.3,
+      "powerRail": "3V3_LDO",
+      "peakCurrentMa": 300
+    },
+    {
+      "signalId": "OLED_SDA",
+      "macroName": "PIN_CUSTOM_OLED_SDA",
+      "peripheral": "SSD1306_OLED",
+      "mode": "I2C_SDA",
+      "assignedPin": 12,
+      "pwmFreqHz": null,
+      "pwmTimer": null,
+      "logicVoltageV": 3.3,
+      "powerRail": "3V3_LDO",
+      "peakCurrentMa": 25
+    },
+    {
+      "signalId": "SOIL_ADC",
+      "macroName": "PIN_CUSTOM_SOIL_ADC",
+      "peripheral": "Soil_Sensor",
+      "mode": "ADC",
+      "assignedPin": 27,
+      "pwmFreqHz": null,
+      "pwmTimer": null,
+      "logicVoltageV": 3.3,
+      "powerRail": "3V3_LDO",
+      "peakCurrentMa": 10
+    },
+    {
+      "signalId": "ECHO_IN",
+      "macroName": "PIN_CUSTOM_ECHO",
+      "peripheral": "HC_SR04",
+      "mode": "INPUT",
+      "assignedPin": 18,
+      "pwmFreqHz": null,
+      "pwmTimer": null,
+      "logicVoltageV": 5,
+      "powerRail": "EXT_5V",
+      "peakCurrentMa": 0
+    },
+    {
+      "signalId": "RELAY_OUT",
+      "macroName": "PIN_CUSTOM_RELAY",
+      "peripheral": "Relay_5V",
+      "mode": "OUTPUT",
+      "assignedPin": 16,
+      "pwmFreqHz": null,
+      "pwmTimer": null,
+      "logicVoltageV": 3.3,
+      "powerRail": "3V3_LDO",
+      "peakCurrentMa": 180
+    },
+    {
+      "signalId": "BUZZER_PWM",
+      "macroName": "PIN_CUSTOM_BUZZER",
+      "peripheral": "Passive_Buzzer",
+      "mode": "PWM",
+      "assignedPin": 17,
+      "pwmFreqHz": 2000,
+      "pwmTimer": 0,
+      "logicVoltageV": 3.3,
+      "powerRail": "3V3_LDO",
+      "peakCurrentMa": 20
+    }
+  ]
+}
