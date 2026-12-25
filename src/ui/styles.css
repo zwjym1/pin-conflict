@@ -2279,10 +2279,20 @@ input {
 }
 
 .code-diag.is-culprit,
-.code-line.is-culprit {
+.code-diag.is-pin-linked,
+.code-line.is-culprit,
+.code-map-row.is-pin-linked,
+.diff-row.is-pin-linked {
   outline: 1.5px solid var(--accent);
   outline-offset: 0;
   box-shadow: 0 0 12px rgba(242, 178, 62, 0.3);
+}
+
+.code-line.is-pin-linked {
+  color: #fff1cf;
+  background: rgba(242, 178, 62, 0.14);
+  box-shadow: inset 2px 0 0 var(--accent);
+  outline: none;
 }
 
 .code-diag-head {

@@ -1227,21 +1227,31 @@ function applyCulpritDom(line: number, pin: number | null): void {
   selectCodeLine(line);
 }
 
-function focusCodeForPin(pin: number): void {
+function codeLineForPin(pin: number): number | null {
   const scan = state.codeScan;
-  if (!scan) {
-    pulsePin(pin);
-    return;
-  }
-  let line: number | null = null;
+  if (!scan) return null;
   const diag =
     scan.diagnostics.find((item) => item.pin === pin && item.conflictType !== null) ??
     scan.diagnostics.find((item) => item.pin === pin);
-  if (diag) line = diag.line;
-  if (line === null) {
-    const mapping = scan.signals.find((item) => item.assignedPin === pin);
-    if (mapping) line = mapping.line;
-  }
+  if (diag) return diag.line;
+  return scan.signals.find((item) => item.assignedPin === pin)?.line ?? null;
+}
+
+function setPinHoverLink(pin: number | null): void {
+  document.querySelectorAll('.is-pin-linked').forEach((node) => node.classList.remove('is-pin-linked'));
+  if (pin === null) return;
+  const line = codeLineForPin(pin);
+  if (line === null) return;
+  document
+    .querySelectorAll(`[data-diag-line="${line}"], .code-view [data-code-line="${line}"]`)
+    .forEach((node) => node.classList.add('is-pin-linked'));
+  document
+    .querySelectorAll(`.code-map-row[data-line-pin="${pin}"], .diff-row[data-line-pin="${pin}"]`)
+    .forEach((node) => node.classList.add('is-pin-linked'));
+}
+
+function focusCodeForPin(pin: number): void {
+  const line = codeLineForPin(pin);
   if (line === null) {
     pulsePin(pin);
     return;
@@ -1425,15 +1435,30 @@ app.addEventListener('drop', (event) => {
   if (file) handleCodeFile(file);
 });
 
-// 悬停报错代码行 / 诊断 / Diff 行时，同步脉冲开发板对应引脚
+// 悬停报错代码行 / 诊断 / Diff 行时，同步脉冲开发板对应引脚；悬停开发板引脚时反向高亮代码行
 app.addEventListener('pointerover', (event) => {
   const target = event.target as Element | null;
+  const pinEl = target?.closest<HTMLElement>('.workbench .pin[data-pin]');
+  if (pinEl) {
+    const related = event.relatedTarget as Node | null;
+    if (!related || !pinEl.contains(related)) {
+      const pin = Number(pinEl.dataset.pin);
+      if (Number.isInteger(pin)) setPinHoverLink(pin);
+    }
+  }
   const item = target?.closest<HTMLElement>('[data-line-pin]');
   if (!item) return;
   const related = event.relatedTarget as Node | null;
   if (related && item.contains(related)) return;
   const pin = Number(item.dataset.linePin);
   if (Number.isInteger(pin)) pulsePin(pin);
+});
+app.addEventListener('pointerout', (event) => {
+  const pinEl = (event.target as Element | null)?.closest<HTMLElement>('.workbench .pin[data-pin]');
+  if (!pinEl) return;
+  const related = event.relatedTarget as Node | null;
+  if (related && pinEl.contains(related)) return;
+  setPinHoverLink(null);
 });
 
 app.addEventListener('click', (event) => {
