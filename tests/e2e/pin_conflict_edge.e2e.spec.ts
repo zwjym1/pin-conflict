@@ -1,174 +1,167 @@
-import { expect, test, type Page } from "@playwright/test";
+import { readFile } from "node:fs/promises";
 
-const SAFE_OUTPUT_PINS = [4, 13, 14, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27, 32, 33];
+import { expect, test } from "@playwright/test";
 
-async function waitSettled(page: Page): Promise<void> {
-  await page.evaluate(async () => {
-    await document.fonts?.ready;
-    await new Promise<void>((resolve) => {
-      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+import {
+  expectDiagnosticsClean,
+  expectNoHorizontalOverflow,
+  openApp,
+  trackDiagnostics,
+  waitSettled,
+} from "./helpers";
+
+const DROPPED_INO = `#include <WiFi.h>
+const int RELAY_PIN = 6;
+const int SERVO_PIN = 34;
+const int LED_PIN = 2;
+void setup() {
+  pinMode(RELAY_PIN, OUTPUT);
+  pinMode(LED_PIN, OUTPUT);
+  WiFi.begin("lab", "12345678");
+  ledcSetup(0, 50, 12);
+  ledcAttachPin(SERVO_PIN, 0);
+}
+void loop() {}
+`;
+
+test.describe("PinConflict AI 代码体检舱验收", () => {
+  test("拖入本地 .ino 松手即解析，代码行与 SVG 引脚双向高亮", async ({ page }) => {
+    const diagnostics = trackDiagnostics(page);
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+    await openApp(page);
+
+    // 通过真实 DataTransfer 拖拽本地文件到代码区
+    const dataTransfer = await page.evaluateHandle(
+      ({ name, text }) => {
+        const dt = new DataTransfer();
+        dt.items.add(new File([text], name, { type: "text/plain" }));
+        return dt;
+      },
+      { name: "danger_sketch.ino", text: DROPPED_INO },
+    );
+    const dropZone = page.locator(".code-drop");
+    await dropZone.dispatchEvent("dragenter", { dataTransfer });
+    await dropZone.dispatchEvent("dragover", { dataTransfer });
+    await dropZone.dispatchEvent("drop", { dataTransfer });
+    await expect(page.locator(".code-file-name")).toHaveText("danger_sketch.ino");
+    await expect(page.locator(".code-diag").first()).toBeVisible();
+    await expect(page.locator("#scene-select")).toContainText("danger_sketch.ino");
+
+    // 解析结果：3 条信号、至少 3 条行号定位、代码行视图、映射列表
+    await expect(page.locator(".code-map-row")).toHaveCount(3);
+    expect(await page.locator(".code-diag").count()).toBeGreaterThanOrEqual(3);
+    expect(await page.locator(".code-line").count()).toBeGreaterThanOrEqual(10);
+    await expectNoHorizontalOverflow(page, "拖入代码解析后");
+
+    // 悬停报错代码行（诊断项）-> SVG 对应引脚脉冲高亮
+    const diag6 = page.locator('.code-diag[data-line-pin="6"]').first();
+    await diag6.hover();
+    await expect(page.locator('.workbench .pin[data-pin="6"]')).toHaveClass(/is-pulse/);
+
+    // 点击板上冲突红脚 GPIO6 -> 代码区滚动并高亮肇事行 + 选中 textarea 对应行
+    await page.locator('.workbench .pin[data-pin="6"]').click({ force: true });
+    await expect(page.locator(".code-line.is-culprit")).toBeVisible();
+    await expect(page.locator('.code-diag[data-diag-line="6"]')).toHaveClass(/is-culprit/);
+    const selected = await page.evaluate(() => {
+      const ta = document.querySelector<HTMLTextAreaElement>("#code-bench-input");
+      return ta ? ta.value.slice(ta.selectionStart, ta.selectionEnd) : "";
     });
-  });
-  await page.waitForTimeout(100);
-}
+    expect(selected).toContain("RELAY_PIN");
+    await expect(page.locator(".code-view .code-line.is-culprit")).toContainText("RELAY_PIN");
 
-async function openApp(page: Page): Promise<void> {
-  await page.goto("/");
-  await expect(page.locator("h1")).toHaveText("PinConflict");
-  await expect(page.locator(".preset-btn")).toHaveCount(3);
-  await waitSettled(page);
-}
+    // 点击代码行 -> 反向下游定位脉冲对应引脚
+    await page.locator('.code-view .code-line[data-line-pin="34"]').last().click();
+    await expect(page.locator('.workbench .pin[data-pin="34"]')).toHaveClass(/is-pulse/);
+    const selectedServo = await page.evaluate(() => {
+      const ta = document.querySelector<HTMLTextAreaElement>("#code-bench-input");
+      return ta ? ta.value.slice(ta.selectionStart, ta.selectionEnd) : "";
+    });
+    expect(selectedServo).toContain("SERVO_PIN");
 
-async function compileBom(page: Page, text: string): Promise<void> {
-  await page.locator("#bom-input").fill(text);
-  await page.locator('[data-action="compile"]').click();
-  await waitSettled(page);
-}
-
-test.describe("PinConflict 边界与异常验收", () => {
-  test("无解场景：16 条输出信号超出安全引脚容量时展示无可行解与冲突集", async ({ page }) => {
-    const pageErrors: string[] = [];
-    page.on("pageerror", (error) => pageErrors.push(error.message));
-    await openApp(page);
-
-    const text = Array.from({ length: 16 }, () => "风扇 PWM GPIO16").join("，");
-    await compileBom(page, text);
-
-    const left = page.locator(".panel-left");
-    const right = page.locator(".panel-right");
-    await expect(left.locator(".notes")).toContainText("本地词典：识别到 16 条信号");
-
-    await expect(right.locator(".panel-title .badge")).toHaveText("无可行解");
-    const banner = right.locator(".status-banner");
-    await expect(banner).toHaveClass(/is-bad/);
-    await expect(banner.locator(".status-title")).toHaveText("无可行解 · 约束不可满足");
-    await expect(banner.locator(".status-sub")).toContainText("无可行解：16 条信号");
-    await expect(banner.locator(".status-sub")).toContainText("可用引脚仅 15 个");
-    await expect(banner.locator(".badge")).toHaveText("无可行解");
-
-    const unsatBox = right.locator(".unsat-box");
-    await expect(unsatBox).toContainText("冲突信号（16）");
-    await expect(unsatBox).toContainText("FAN_PWM");
-    await expect(unsatBox).toContainText("资源需求：需要 16，可用 15");
-    await expect(unsatBox.locator(".unsat-constraints")).toContainText(
-      "alldiff:FAN_PWM:FAN_PWM_2",
-    );
-
-    // 不展示任何重路由后非法引脚，不生成 pins.h，导出按钮禁用
-    await expect(right.locator("table")).toHaveCount(0);
-    await expect(right.locator(".empty")).toContainText("无可行解，未生成重路由引脚分配");
-    await expect(right.locator("pre.code-block")).toContainText("求解失败，未生成 pins.h");
-    await expect(right.locator('[data-action="copy"]')).toBeDisabled();
-    await expect(right.locator('[data-action="download"]')).toBeDisabled();
-    expect(pageErrors).toEqual([]);
+    expectDiagnosticsClean(diagnostics);
   });
 
-  test("非法输入：空文本 / 仅 ESP32 / 未知元件 / 重复声明 / 越界 GPIO", async ({ page }) => {
-    const pageErrors: string[] = [];
-    page.on("pageerror", (error) => pageErrors.push(error.message));
+  test("一键复制修复后完整代码 + 复制给 AI 的硬件护栏 Prompt + 导出 Patch", async ({ page }) => {
+    const diagnostics = trackDiagnostics(page);
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
     await openApp(page);
 
-    const left = page.locator(".panel-left");
-    const middle = page.locator(".panel-middle");
-    const right = page.locator(".panel-right");
+    await page.locator('[data-action="sample-arduino"]').click();
+    await expect(page.locator(".code-map-row")).toHaveCount(6);
+    await expect(page.locator(".code-diag").first()).toBeVisible();
 
-    // 空文本
-    await compileBom(page, "");
-    await expect(left.locator(".notes")).toContainText("本地词典：输入为空，未生成任何信号");
-    await expect(middle.getByText("当前清单未识别到任何信号")).toBeVisible();
-    await expect(right.locator(".panel-title .badge")).toHaveText("未识别信号");
-    const emptyBanner = right.locator(".status-banner");
-    await expect(emptyBanner).toHaveClass(/is-empty/);
-    await expect(emptyBanner.locator(".status-title")).toHaveText("未识别到外设信号");
-    await expect(emptyBanner.locator(".badge")).toHaveText("待补充");
-    await expect(right.locator(".empty")).toContainText("未识别到外设信号，未生成引脚分配");
-    await expect(right.locator("pre.code-block")).toContainText("未识别到外设信号，未生成 pins.h");
-    await expect(right.locator('[data-action="copy"]')).toBeDisabled();
-    await expect(right.locator('[data-action="download"]')).toBeDisabled();
+    // 修复后完整代码：原地替换危险引脚 + 分压/外接供电注释
+    const fixedButton = page.locator('[data-action="copy-fixed-code"]').first();
+    await expect(fixedButton).toBeEnabled();
+    await fixedButton.click();
+    await expect(fixedButton).toContainText("已复制");
+    const fixed = (await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, "\n");
+    expect(fixed).toContain("PinConflict 安全修复版");
+    expect(fixed).toContain("已按 CSP 重路由输出替换下列引脚");
+    expect(fixed).toMatch(/const int RELAY_PIN = (?!6\b)\d+;/);
+    expect(fixed).toMatch(/const int OLED_SDA = (?!12\b)\d+;/);
+    expect(fixed).toContain("#include <WiFi.h>");
+    expect(fixed).toContain("外接供电");
+    expect(fixed).toContain("void loop()");
 
-    // 仅写 ESP32
-    await compileBom(page, "ESP32");
-    await expect(left.locator(".notes")).toContainText('从句 "ESP32" 未匹配到已知外设');
-    await expect(left.locator(".notes")).toContainText("本地词典：未识别到外设");
-    await expect(middle.locator("table tbody tr")).toHaveCount(0);
+    // 硬件护栏 Prompt：锁定合法解 GPIO + 禁用规则
+    const promptButton = page.locator('[data-action="copy-ai-prompt"]').first();
+    await expect(promptButton).toBeEnabled();
+    await promptButton.click();
+    await expect(promptButton).toContainText("已复制");
+    const prompt = (await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, "\n");
+    expect(prompt).toContain("# ESP32 硬件护栏约束");
+    expect(prompt).toContain("已锁定引脚分配");
+    expect(prompt).toContain("Flash SPI 禁区");
+    expect(prompt).toContain("GPIO 6, 7, 8, 9, 10, 11");
+    expect(prompt).toContain("Strapping 启动引脚");
+    expect(prompt).toContain("只读输入引脚");
+    expect(prompt).toContain("Wi-Fi 与 ADC2");
+    expect(prompt).toContain("PWM Timer");
+    expect(prompt).toContain("RELAY_PIN");
+    expect(prompt).toContain("SERVO_PIN");
+    // 护栏里锁定的引脚应与内核重路由结果一致（不再出现 Flash 引脚 6）
+    const relayRow = prompt.split("\n").find((line) => line.includes("RELAY_PIN") && line.startsWith("|"));
+    expect(relayRow).toBeTruthy();
+    expect(relayRow).not.toMatch(/\| GPIO 6 \|/);
 
-    // 不存在的元件名
-    await compileBom(page, "量子纠缠咖啡机 GPIO16");
-    await expect(left.locator(".notes")).toContainText(
-      '从句 "量子纠缠咖啡机 GPIO16" 未匹配到已知外设',
-    );
-    await expect(middle.locator("table tbody tr")).toHaveCount(0);
-    await expect(right.locator(".status-banner")).toHaveClass(/is-empty/);
+    // 导出代码 Patch
+    const [download] = await Promise.all([
+      page.waitForEvent("download"),
+      page.locator('[data-action="export-patch"]').first().click(),
+    ]);
+    expect(download.suggestedFilename()).toBe("pin-conflict-fix.patch");
+    const patchPath = await download.path();
+    expect(patchPath).toBeTruthy();
+    const patchText = await readFile(patchPath as string, "utf8");
+    expect(patchText).toContain("--- a/sketch.ino");
+    expect(patchText).toContain("+++ b/sketch.ino");
+    expect(patchText).toContain("pins.h");
 
-    // 同一外设重复声明：自动生成唯一 signalId / 宏名
-    await compileBom(page, "风扇 PWM GPIO16，风扇 PWM GPIO17");
-    await expect(left.locator(".notes")).toContainText("本地词典：识别到 2 条信号");
-    const rows = middle.locator("table tbody tr");
-    await expect(rows).toHaveCount(2);
-    await expect(rows.nth(0)).toContainText("FAN_PWM");
-    await expect(rows.nth(1)).toContainText("FAN_PWM_2");
-    const duplicatedCode = right.locator("pre.code-block");
-    await expect(duplicatedCode).toContainText("#define PIN_COOLING_FAN 16");
-    await expect(duplicatedCode).toContainText("#define PIN_COOLING_FAN_2 17");
-    await expect(right.locator(".status-banner")).toHaveClass(/is-ok/);
-
-    // 越界引脚 GPIO 99：显式告警并跳过，不静默回退到默认引脚
-    await compileBom(page, "风扇 PWM GPIO99");
-    await expect(left.locator(".notes")).toContainText(
-      "GPIO 99 超出 ESP32 有效范围 0..39",
-    );
-    await expect(left.locator(".notes")).toContainText("无有效 GPIO，已跳过该从句");
-    await expect(middle.locator("table tbody tr")).toHaveCount(0);
-    await expect(middle.getByText("当前清单未识别到任何信号")).toBeVisible();
-    await expect(right.locator("pre.code-block")).not.toContainText("PIN_COOLING_FAN");
-    await expect(right.locator(".status-banner")).toHaveClass(/is-empty/);
-    expect(pageErrors).toEqual([]);
+    expectDiagnosticsClean(diagnostics);
   });
 
-  test("边界：单信号、恰好占满 15 个合法引脚、5V 逻辑信号全部分压", async ({ page }) => {
-    const pageErrors: string[] = [];
-    page.on("pageerror", (error) => pageErrors.push(error.message));
+  test("MicroPython 示例：扫描可定位、修复代码使用 # 注释并可复制", async ({ page }) => {
+    const diagnostics = trackDiagnostics(page);
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
     await openApp(page);
 
-    const left = page.locator(".panel-left");
-    const middle = page.locator(".panel-middle");
-    const right = page.locator(".panel-right");
+    await page.locator('[data-action="sample-micropython"]').click();
+    await waitSettled(page, 260);
+    expect(await page.locator(".code-map-row").count()).toBeGreaterThanOrEqual(4);
+    await expect(page.locator(".code-summary")).toContainText("条信号");
 
-    // 单个信号
-    await compileBom(page, "风扇 PWM GPIO16");
-    await expect(middle.locator("table tbody tr")).toHaveCount(1);
-    await expect(middle.locator(".panel-title .badge")).toHaveText("冲突 0");
-    await expect(right.locator(".status-banner")).toHaveClass(/is-ok/);
-    await expect(right.locator(".panel-title .badge")).toHaveText("残余冲突 0");
-    await expect(right.locator("table tbody tr")).toHaveCount(1);
-    await expect(right.locator("pre.code-block")).toContainText("#define PIN_COOLING_FAN 16");
+    const fixedButton = page.locator('[data-action="copy-fixed-code"]').first();
+    await expect(fixedButton).toBeEnabled();
+    await fixedButton.click();
+    await expect(fixedButton).toContainText("已复制");
+    const fixed = (await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, "\n");
+    expect(fixed).toContain("# ===== PinConflict 安全修复版");
+    expect(fixed).toContain("import network");
+    expect(fixed).toMatch(/relay = Pin\((?!6\b)\d+, Pin\.OUT\)/);
+    expect(fixed).toMatch(/led = Pin\((?!2\b)\d+, Pin\.OUT\)/);
+    expect(fixed).toContain("i2c = I2C(scl=Pin(");
 
-    // 恰好占满 15 个安全输出引脚
-    const fullText = SAFE_OUTPUT_PINS.map((pin) => `风扇 PWM GPIO${pin}`).join("，");
-    await compileBom(page, fullText);
-    await expect(left.locator(".notes")).toContainText("本地词典：识别到 15 条信号");
-    await expect(middle.locator("table tbody tr")).toHaveCount(15);
-    await expect(right.locator(".status-banner")).toHaveClass(/is-ok/);
-    await expect(right.locator(".panel-title .badge")).toHaveText("残余冲突 0");
-    await expect(right.locator("table tbody tr")).toHaveCount(15);
-    const fullCode = (await right.locator("pre.code-block").textContent()) ?? "";
-    expect((fullCode.match(/^#define PIN_COOLING_FAN(_\d+)? \d+/gm) ?? []).length).toBe(15);
-    for (const pin of SAFE_OUTPUT_PINS) {
-      await expect(right.locator("table tbody")).toContainText(String(pin));
-    }
-
-    // 全部 5V 逻辑信号均输出分压建议
-    await compileBom(page, "HC-SR04 超声波 GPIO18 GPIO19，HC-SR04 超声波 GPIO4 GPIO13");
-    await expect(middle.locator("table tbody tr")).toHaveCount(4);
-    await expect(middle.locator(".panel-title .badge")).toHaveText("冲突 2");
-    await expect(right.locator(".status-banner")).toHaveClass(/is-ok/);
-    await expect(right.locator(".fix-list li")).toHaveCount(2);
-    await expect(right.locator(".fix-list")).toContainText("PIN_SONAR_ECHO 分压修正：5V → 3.3V");
-    await expect(right.locator(".fix-list")).toContainText("PIN_SONAR_ECHO_2 分压修正：5V → 3.3V");
-    const dividerCode = (await right.locator("pre.code-block").textContent()) ?? "";
-    expect(dividerCode).toContain("/* PIN_SONAR_ECHO: 5V -> 3.3V */");
-    expect(dividerCode).toContain("/* PIN_SONAR_ECHO_2: 5V -> 3.3V */");
-    expect((dividerCode.match(/voltage_divider_applied/g) ?? []).length).toBe(2);
-    expect(pageErrors).toEqual([]);
+    expectDiagnosticsClean(diagnostics);
   });
 });
