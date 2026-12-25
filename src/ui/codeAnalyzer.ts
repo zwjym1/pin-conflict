@@ -44,6 +44,7 @@ export interface CodeDiagnostic {
 }
 
 export interface CodeScanResult {
+  source: string;
   language: CodeLanguage;
   wifiEnabled: boolean;
   signals: CodeSignalMapping[];
@@ -561,8 +562,9 @@ function uniqueName(base: string, used: Set<string>): string {
 }
 
 export function analyzeGeneratedCode(code: string, caps: BoardCapabilities): CodeScanResult {
+  const language = detectLanguage(maskNonCode(code, 'arduino').replace(/^\s*#(?!include|define).*$/gm, ''));
   const lines = code.split(/\r?\n/);
-  const language = detectLanguage(code);
+  const maskedLines = maskNonCode(code, language).split(/\r?\n/);
   const ctx: ScanContext = {
     symbols: new Map(),
     observations: new Map(),
@@ -573,8 +575,8 @@ export function analyzeGeneratedCode(code: string, caps: BoardCapabilities): Cod
   const seenOutOfRange = new Set<number>();
   const wifiState = { enabled: false };
 
-  scanSymbols(lines, ctx, seenOutOfRange);
-  scanUsageLines(lines, ctx, wifiState, seenOutOfRange);
+  scanSymbols(maskedLines, ctx, seenOutOfRange);
+  scanUsageLines(maskedLines, ctx, wifiState, seenOutOfRange);
 
   const usedSignalIds = new Set<string>();
   const usedMacros = new Set<string>();
@@ -625,7 +627,7 @@ export function analyzeGeneratedCode(code: string, caps: BoardCapabilities): Cod
       pwmTimer: req.pwmTimer,
       line: best.line,
       defineLine: best.symbol?.line ?? null,
-      snippet: best.snippet,
+      snippet: lines[best.line - 1].trim(),
       origin: best.origin,
       sourceToken: best.sourceToken,
     });
@@ -686,6 +688,7 @@ export function analyzeGeneratedCode(code: string, caps: BoardCapabilities): Cod
   diagnostics.sort((a, b) => a.line - b.line);
 
   return {
+    source: code,
     language,
     wifiEnabled: wifiState.enabled,
     signals: signalsMapping,
@@ -695,6 +698,111 @@ export function analyzeGeneratedCode(code: string, caps: BoardCapabilities): Cod
     diagnostics,
     notes,
   };
+}
+
+function maskNonCode(code: string, language: CodeLanguage): string {
+  const pattern = language === 'micropython'
+    ? /'''[\s\S]*?(?:'''|$)|"""[\s\S]*?(?:"""|$)|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|#[^\r\n]*/g
+    : /\bR"([^\s()\\]{0,16})\([\s\S]*?\)\1"|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|\/\*[\s\S]*?(?:\*\/|$)|\/\/[^\r\n]*/g;
+  return code.replace(pattern, (token) => {
+    const blank = token.replace(/[^\r\n]/g, ' ');
+    // 字符串参数必须与空参数区分；注释则视作空白。
+    return /^(?:#|\/\/|\/\*)/.test(token) ? blank : `~${blank.slice(1)}`;
+  });
+}
+
+function rewriteSource(original: string, scan: CodeScanResult): string | null {
+  const { reroute, signals, language } = scan;
+  if (original !== scan.source || !signals.length || !reroute.solved || reroute.unsat || reroute.postConflicts.length) return null;
+  const pins = new Map<number, number>();
+  const final = new Map(reroute.reroutedConfig.signals.map(s => [s.signalId, s]));
+  for (const signal of signals) {
+    const target = final.get(signal.signalId);
+    if (!target || pins.has(signal.assignedPin)) return null;
+    pins.set(signal.assignedPin, target.assignedPin);
+  }
+  if (final.size !== pins.size) return null;
+  const code = maskNonCode(original, language);
+  const edits = new Map<number, { end: number; text: string }>();
+  const seen = new Set<number>();
+  const symbols = new Map<string, Array<{ range: [number, number]; pin: number }>>();
+  const definitions = /(?:^[ \t]*#define[ \t]+([A-Za-z_]\w*)[ \t]+(?:GPIO_NUM_)?(\d+)[ \t]*(?=\r?$)|\b(?:(?:const|constexpr)\s+)?(?:int|uint8_t|byte|uint16_t|uint32_t|gpio_num_t)\s+([A-Za-z_]\w*)\s*=\s*(?:GPIO_NUM_)?(\d+)(?=\s*;))/gmd;
+  if (language === 'arduino') for (const m of code.matchAll(definitions)) {
+    const name = m[1] ?? m[3];
+    const range = m.indices![m[1] ? 2 : 4]!;
+    const values = symbols.get(name) ?? [];
+    values.push({ range, pin: Number(m[2] ?? m[4]) });
+    symbols.set(name, values);
+  }
+  const addPin = (from: number, to: number): boolean => {
+    const token = code.slice(from, to).trim();
+    const start = from + code.slice(from, to).indexOf(token);
+    const direct = /^(GPIO_NUM_)?(0|[1-9]\d*)$/.exec(token);
+    const values = symbols.get(token);
+    if (!direct && (!values || values.length !== 1)) return false;
+    const pin = direct ? Number(direct[2]) : values![0].pin;
+    const next = pins.get(pin);
+    if (next === undefined) return false;
+    seen.add(pin);
+    if (pin !== next) {
+      if (direct) edits.set(start, { end: start + token.length, text: `${direct[1] ?? ''}${next}` });
+      else {
+        const [a, b] = values![0].range;
+        const writes = new RegExp(`\\b${token}\\s*(?:=(?!=)|[+*/%&|^-]=|\\+\\+|--)`, 'g');
+        if ([...code.matchAll(writes)].some(m => m.index > a || m.index + m[0].length > a || !code.slice(m.index + m[0].length, a).match(/^\s*$/))) return false;
+        edits.set(a, { end: b, text: String(next) });
+      }
+    }
+    return true;
+  };
+  const apiArgIndexes: Record<string, number[]> = language === 'micropython'
+    ? { Pin: [0], ADC: [], PWM: [], I2C: [] }
+    : { pinMode: [0], digitalWrite: [0], digitalRead: [0], analogRead: [0], analogWrite: [0], analogSetPinAttenuation: [0], ledcAttachPin: [0], touchRead: [0], pulseIn: [0], pulseInLong: [0], tone: [0], noTone: [0], attach: [0], begin: [0, 1] };
+  const apis = language === 'micropython'
+    ? /\b(?:machine\.)?(I2C|Pin|ADC|PWM)\s*\(/g
+    : /\b(pinMode|digitalWrite|digitalRead|analogRead|analogWrite|analogSetPinAttenuation|ledcAttachPin|touchRead|pulseIn(?:Long)?|tone|noTone|Wire\.begin|[A-Za-z_]\w*\.attach)\s*\(/g;
+  for (const call of code.matchAll(apis)) {
+    const api = call[1];
+    const method = api.split('.').at(-1)!;
+    const argsStart = call.index + call[0].length;
+    let callDepth = 0;
+    let argsEnd = -1;
+    for (let i = argsStart; i < code.length; i++) {
+      if (code[i] === '(') callDepth++;
+      else if (code[i] === ')' && callDepth === 0) { argsEnd = i; break; }
+      else if (code[i] === ')') callDepth--;
+    }
+    if (argsEnd < 0) return null;
+    if (method === 'attach') {
+      const name = api.split('.')[0];
+      if (!/servo/i.test(name) && !new RegExp(`\\bServo\\s+${name}\\b`).test(code)) continue;
+    }
+    const start = argsStart;
+    const args: Array<[number, number]> = [];
+    let depth = 0;
+    let cursor = start;
+    for (let i = start; i < code.length; i++) {
+      const ch = code[i];
+      if (ch === ')' && depth === 0) { args.push([cursor, i]); break; }
+      if ('([{'.includes(ch)) depth++;
+      else if (')]}'.includes(ch)) depth--;
+      else if (ch === ',' && depth === 0) { args.push([cursor, i]); cursor = i + 1; }
+    }
+    if (!args.length) return null;
+    if (language === 'micropython' && api !== 'Pin' && args.some(arg => /\bPin\s*\(/.test(code.slice(...arg)))) continue;
+    if (api === 'Wire.begin' && args.length === 1 && !code.slice(...args[0]).trim()) {
+      const sda = pins.get(21), scl = pins.get(22);
+      if (sda === undefined || scl === undefined) return null;
+      seen.add(21); seen.add(22);
+      if (sda !== 21 || scl !== 22) edits.set(start, { end: start, text: `${sda}, ${scl}` });
+    } else if (!addPin(...args[0]) || (api === 'Wire.begin' && (!args[1] || !addPin(...args[1])))) return null;
+  }
+  if ([...pins.keys()].some(pin => !seen.has(pin))) return null;
+  let output = original;
+  for (const [start, { end, text }] of [...edits].sort(([a], [b]) => b - a)) {
+    output = output.slice(0, start) + text + output.slice(end);
+  }
+  return output;
 }
 
 function rewriteLineForPin(
@@ -733,12 +841,30 @@ function rewriteLineForPin(
 
   // 行内直接写数字引脚：pinMode(12, ...)、analogRead(27)、WiFi 等
   let out = rawLine;
-  if (symbolName) {
-    // 通过宏名引用的代码行无需改动，宏定义行会更新
-    return out;
-  }
+  const codeEnd = (() => {
+    let quote = '';
+    let escaped = false;
+    for (let i = 0; i < rawLine.length; i++) {
+      const ch = rawLine[i];
+      if (quote) {
+        if (escaped) escaped = false;
+        else if (ch === '\\\\') escaped = true;
+        else if (ch === quote) quote = '';
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '/' && rawLine[i + 1] === '/') {
+        return i;
+      } else if (ch === '#') {
+        return i;
+      }
+    }
+    return rawLine.length;
+  })();
+  const code = rawLine.slice(0, codeEnd);
+  const suffix = rawLine.slice(codeEnd);
+  if (symbolName && /^[A-Za-z_]\w*$/.test(symbolName) && !code.includes(symbolName)) return rawLine;
   const pinFuncs = /\b(pinMode|digitalWrite|digitalRead|analogRead|ledcAttachPin|touchRead)\s*\(\s*(\d+)\b/g;
-  out = out.replace(pinFuncs, (whole, fn: string, num: string) => {
+  out = code.replace(pinFuncs, (whole, _fn: string, num: string) => {
     if (Number(num) !== oldPin) return whole;
     return whole.replace(/(\(\s*)\d+/, `$1${newPin}`);
   });
@@ -749,12 +875,12 @@ function rewriteLineForPin(
   out = out.replace(/\bWire\.begin\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)/g, (whole, a: string, b: string) => {
     const na = Number(a) === oldPin ? newPin : Number(a);
     const nb = Number(b) === oldPin ? newPin : Number(b);
-    return `Wire.begin(${na}, ${nb})`;
+    return whole.replace(/(\(\s*)\d+/, `$1${na}`).replace(/,\s*\d+\s*\)$/, (match) => match.replace(/\d+/, String(nb)));
   });
   out = out.replace(/\b(servo\w*)\.attach\s*\(\s*(\d+)\s*\)/gi, (whole, name: string, num: string) =>
     Number(num) === oldPin ? `${name}.attach(${newPin})` : whole,
   );
-  return out;
+  return `${out}${suffix}`;
 }
 
 /**
@@ -763,32 +889,14 @@ function rewriteLineForPin(
  */
 export function buildCodePatch(originalCode: string, scan: CodeScanResult): CodePatchResult {
   const originalLines = originalCode.split(/\r?\n/);
-  const reroutedSignals = scan.reroute.unsat ? [] : scan.reroute.reroutedConfig.signals;
-  const newPinBySignal = new Map(reroutedSignals.map((signal) => [signal.signalId, signal.assignedPin]));
-
+  const body = rewriteSource(originalCode, scan);
+  if (body === null) return { text: '', lines: [], changedLines: 0, empty: true };
+  const reroutedSignals = scan.reroute.reroutedConfig.signals;
   const changes = new Map<number, { before: string; after: string }>();
-  for (const mapping of scan.signals) {
-    const newPin = newPinBySignal.get(mapping.signalId);
-    if (newPin === undefined || newPin === mapping.assignedPin) continue;
-    const candidateLines = new Set<number>();
-    if (mapping.defineLine !== null) candidateLines.add(mapping.defineLine);
-    candidateLines.add(mapping.line);
-    for (const lineNo of candidateLines) {
-      const idx = lineNo - 1;
-      if (idx < 0 || idx >= originalLines.length) continue;
-      const raw = originalLines[idx];
-      const rewritten = rewriteLineForPin(raw, mapping.assignedPin, newPin, mapping.sourceToken);
-      if (rewritten !== raw) {
-        const existing = changes.get(lineNo);
-        if (existing) {
-          const next = rewriteLineForPin(existing.after, mapping.assignedPin, newPin, mapping.sourceToken);
-          changes.set(lineNo, { before: existing.before, after: next });
-        } else {
-          changes.set(lineNo, { before: raw, after: rewritten });
-        }
-      }
-    }
-  }
+  body.split(/\r?\n/).forEach((after, i) => {
+    const before = originalLines[i];
+    if (after !== before) changes.set(i + 1, { before, after });
+  });
 
   const patchLines: PatchLine[] = [];
   const diffLines: string[] = [];
@@ -841,10 +949,10 @@ export function buildCodePatch(originalCode: string, scan: CodeScanResult): Code
       patchLines.push({ type: 'file', content: '--- /dev/null' });
       patchLines.push({ type: 'file', content: '+++ b/pins.py' });
       diffLines.push('--- /dev/null', '+++ b/pins.py');
-      patchLines.push({ type: 'hunk', content: '@@ -0,0 +1,2 @@' });
-      diffLines.push('@@ -0,0 +1,2 @@');
-      patchLines.push({ type: 'add', content: '# Auto-generated by PinConflict for MicroPython' });
-      diffLines.push('# Auto-generated by PinConflict for MicroPython');
+      const hunk = `@@ -0,0 +1,${reroutedSignals.length + 1} @@`;
+      const heading = '+# Auto-generated by PinConflict for MicroPython';
+      patchLines.push({ type: 'hunk', content: hunk }, { type: 'add', content: heading });
+      diffLines.push(hunk, heading);
       for (const signal of reroutedSignals) {
         const line = `${signal.signalId} = ${signal.assignedPin}  # ${signal.peripheral} (${signal.mode})`;
         patchLines.push({ type: 'add', content: `+${line}` });
@@ -870,6 +978,144 @@ export function buildCodePatch(originalCode: string, scan: CodeScanResult): Code
     changedLines: sortedChangeLineNos.length,
     empty: sortedChangeLineNos.length === 0 && scan.reroute.pinsHeader.length === 0,
   };
+}
+
+function lineCommentPrefix(language: CodeLanguage): string {
+  return language === 'micropython' ? '#' : '//';
+}
+
+/**
+ * 一键复制修复后完整代码：按重路由后的引脚映射在原源码中原地替换引脚编号，
+ * 并在文件头补齐分压 / 外接供电 / LEDC Timer 接线注释，复制即可直接烧录。
+ */
+export function buildFixedCode(originalCode: string, scan: CodeScanResult): string {
+  const body = rewriteSource(originalCode, scan);
+  if (body === null) return '';
+  const comment = lineCommentPrefix(scan.language);
+  const reroutedSignals = scan.reroute.reroutedConfig.signals;
+  const oldPinBySignal = new Map(scan.signals.map((mapping) => [mapping.signalId, mapping.assignedPin]));
+
+  const header: string[] = [];
+  header.push(`${comment} ===== PinConflict 安全修复版 · 上电前请核对接线与供电 =====`);
+  header.push(`${comment} 已按 CSP 重路由输出替换下列引脚，禁止再改回原值：`);
+  for (const signal of reroutedSignals) {
+    const oldPin = oldPinBySignal.get(signal.signalId);
+    if (oldPin === undefined || oldPin === signal.assignedPin) continue;
+    header.push(
+      `${comment} 改线：${signal.macroName} (${signal.signalId}) GPIO ${oldPin} → GPIO ${signal.assignedPin}`,
+    );
+  }
+  for (const fix of scan.reroute.voltageDividerFixes) {
+    header.push(
+      `${comment} 分压：${fix.macroName} ${fix.fromV}V → ${fix.toV}V，必须串电阻分压（如 1kΩ + 2kΩ）后再接 ESP32`,
+    );
+  }
+  const extSignals = reroutedSignals.filter((signal) => signal.powerRail === 'EXT_5V');
+  const migrated = new Set(scan.reroute.migratedTo5V);
+  const notedExt = new Set<string>();
+  for (const signal of extSignals) {
+    if (notedExt.has(signal.macroName)) continue;
+    notedExt.add(signal.macroName);
+    if (migrated.has(signal.signalId)) {
+      header.push(
+        `${comment} 外接供电：${signal.macroName} (${signal.signalId}) 已迁移至外部独立 5V（EXT_5V），务必与开发板共地 GND`,
+      );
+    } else {
+      header.push(
+        `${comment} 外接供电：${signal.macroName} (${signal.signalId}) 使用外部 5V 供电，并与开发板共地 GND`,
+      );
+    }
+  }
+  for (const timer of scan.reroute.pwmTimers) {
+    header.push(
+      `${comment} PWM：${timer.macroName} 使用 LEDC Timer ${timer.pwmTimer} @ ${timer.pwmFreqHz} Hz`,
+    );
+  }
+  header.push('');
+
+  const newline = body.includes('\r\n') ? '\r\n' : '\n';
+  const prefix = body.match(/^\uFEFF?(?:#![^\n]*\n)?(?:#[^\n]*coding[:=][^\n]*\n)?/)![0];
+  return prefix + header.join(newline) + body.slice(prefix.length);
+}
+
+/**
+ * 复制给 AI 的硬件护栏 Prompt：基于当前合法解生成 Markdown 约束说明，
+ * 锁定已分配 GPIO，并列出 Flash / Strapping / ADC2 / 供电轨等硬性规则。
+ */
+export function buildGuardrailPrompt(result: PinRerouteResult, caps: BoardCapabilities): string {
+  const out: string[] = [];
+  out.push('# ESP32 硬件护栏约束（PinConflict 自动生成）');
+  out.push('');
+  out.push('你正在为 ESP32 编写/修改固件。必须严格遵守下方已锁定的引脚分配与硬件规则，不得擅自更换 GPIO。');
+  out.push('');
+  out.push('## 已锁定引脚分配（来自 CSP 合法解）');
+  if (result.solved && !result.unsat) {
+    out.push('| 信号 | 宏名 | 外设 | 模式 | GPIO | 供电轨 | PWM / Timer |');
+    out.push('| --- | --- | --- | --- | --- | --- | --- |');
+    for (const signal of result.reroutedConfig.signals) {
+      const pwm =
+        signal.mode === 'PWM'
+          ? `${signal.pwmFreqHz ?? 0} Hz / LEDC Timer ${signal.pwmTimer ?? '-'}`
+          : '—';
+      out.push(
+        `| ${signal.signalId} | ${signal.macroName} | ${signal.peripheral} | ${signal.mode} | GPIO ${signal.assignedPin} | ${signal.powerRail} | ${pwm} |`,
+      );
+    }
+  } else {
+    out.push(
+      `- 当前无合法解：${result.unsat ? result.unsat.message : '未识别到可求解的信号'}。请勿凭空分配引脚，先解决冲突后再生成代码。`,
+    );
+  }
+  out.push('');
+  out.push('## 绝对禁止（ESP32 硬件红线）');
+  out.push(
+    `- Flash SPI 禁区：GPIO ${caps.flashForbiddenPins.join(', ')} 严禁占用或输出，否则上电无法启动。`,
+  );
+  const strappingKeys = Object.keys(caps.strappingPins);
+  out.push(
+    `- Strapping 启动引脚：GPIO ${strappingKeys.join(', ')} 不要接外设；${
+      strappingKeys
+        .map((key) => `GPIO ${key}（${caps.strappingPins[key]}）`)
+        .join('；') || '无'
+    }。`,
+  );
+  out.push(
+    `- 只读输入引脚：GPIO ${caps.inputOnlyPins.join(', ')} 只能做 INPUT，禁止 OUTPUT / PWM / I2C。`,
+  );
+  out.push(
+    `- Wi-Fi 与 ADC2：Wi-Fi 开启时 ADC 只允许使用 ADC1 [${caps.adc1Pins.join(', ')}]，禁止使用 ADC2 [${caps.adc2Pins.join(', ')}]。`,
+  );
+  out.push(
+    `- 电平耐压：GPIO 逻辑耐压 ${caps.logicMaxV}V；任何 5V 逻辑信号必须先用电阻分压（如 1kΩ + 2kΩ）降到 ${caps.logicMaxV}V。`,
+  );
+  out.push(
+    `- 供电能力：3.3V LDO 安全上限 ${caps.ldoSafeMa} mA（Wi-Fi TX 峰值 ${caps.wifiTxPeakMa} mA）；峰值电流 ≥150 mA 的外设（舵机/电机/继电器）必须走外部独立 5V 并与开发板共地 GND。`,
+  );
+  out.push(
+    '- PWM Timer：LEDC Timer 仅 0..3 共 4 个，不同频率的 PWM 必须使用互不相同的 Timer，同频可共用。',
+  );
+  out.push('');
+  if (result.solved && !result.unsat) {
+    const notes: string[] = [];
+    for (const fix of result.voltageDividerFixes) {
+      notes.push(`${fix.macroName}：${fix.fromV}V → ${fix.toV}V，${fix.suggestion}`);
+    }
+    for (const signal of result.reroutedConfig.signals) {
+      if (signal.powerRail === 'EXT_5V') {
+        notes.push(`${signal.macroName}：使用 EXT_5V 外部独立 5V 供电并与开发板共地`);
+      }
+    }
+    if (notes.length > 0) {
+      out.push('## 接线与供电要求');
+      for (const note of notes) out.push(`- ${note}`);
+      out.push('');
+    }
+    out.push('## 代码输出要求');
+    out.push('- 直接使用上表锁定的 GPIO 编号或宏名，不要新增/改动引脚。');
+    out.push('- 保留引脚注释，并在文件头列出分压/外接供电说明。');
+    out.push('- 输出完整可编译/可烧录代码，不要省略 setup/loop 或初始化逻辑。');
+  }
+  return `${out.join('\n')}\n`;
 }
 
 export const CODE_SAMPLES: Array<{ id: string; label: string; code: string }> = [

@@ -155,27 +155,13 @@ export function playArc(): void {
   });
 }
 
-/** 4) 一键避坑重连：多根线依次落针的上升音阶 + 完成提示音 */
-export function playReroute(): void {
+/** 4) 一键避坑重连：单根线落针时播放一枚对应音阶，调用时刻与 landPulse 对齐 */
+export function playReroute(index = 0): void {
   schedule((c, t) => {
     const notes = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5];
-    notes.forEach((freq, i) => {
-      const at = t + 0.05 + i * 0.085;
-      tone(c, { type: 'triangle', freq, endFreq: freq, start: at, duration: 0.1, gain: 0.075, attack: 0.005 });
-      noise(c, { start: at, duration: 0.018, gain: 0.04, filterType: 'bandpass', filterFreq: 2200 + i * 120, q: 1.5 });
-    });
-    const finish = t + 0.05 + notes.length * 0.085 + 0.04;
-    [1046.5, 1318.51, 1567.98].forEach((freq, i) => {
-      tone(c, {
-        type: 'sine',
-        freq,
-        start: finish + i * 0.012,
-        duration: 0.42,
-        gain: 0.055,
-        attack: 0.01,
-      });
-    });
-    tone(c, { type: 'triangle', freq: 1567.98, endFreq: 2093, start: finish + 0.12, duration: 0.2, gain: 0.03 });
+    const freq = notes[index % notes.length];
+    tone(c, { type: 'triangle', freq, endFreq: freq, start: t, duration: 0.1, gain: 0.075, attack: 0.005 });
+    noise(c, { start: t, duration: 0.018, gain: 0.04, filterType: 'bandpass', filterFreq: 2200 + (index % notes.length) * 120, q: 1.5 });
   });
 }
 

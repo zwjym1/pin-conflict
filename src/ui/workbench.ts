@@ -22,6 +22,14 @@ export interface TerminalLine {
   text: string;
 }
 
+export interface RerouteAnimItem {
+  signalId: string;
+  fromPin: number;
+  toPin: number;
+  color: string;
+  delay: number;
+}
+
 export interface BenchState {
   plugged: boolean;
   switchOn: boolean;
@@ -30,6 +38,8 @@ export interface BenchState {
   lastPhase: PowerPhase;
   forceArc: boolean;
   terminal: TerminalLine[];
+  xray: boolean;
+  rerouteAnim: { at: number; items: RerouteAnimItem[]; landed: number } | null;
 }
 
 export interface BenchHost {
@@ -41,7 +51,7 @@ export interface BenchHost {
   assignSignalPin(signalId: string, pin: number): void;
   setExtPower(on: boolean): void;
   applyReroute(): void;
-  openCodeDrawer(): void;
+  pinClicked(pin: number): void;
 }
 
 export function createBenchState(): BenchState {
@@ -52,22 +62,24 @@ export function createBenchState(): BenchState {
     selectedWire: null,
     lastPhase: 'off',
     forceArc: false,
+    xray: false,
+    rerouteAnim: null,
     terminal: [
-      { kind: 'info', text: 'PinConflict ESP32 Retro Terminal · 等待接线与上电...' },
-      { kind: 'info', text: '提示：插入 USB-C 并拨下船型电源开关后执行上电自检（POST）' },
+      { kind: 'info', text: 'PinConflict ESP32 Terminal · 等待接线与上电...' },
+      { kind: 'info', text: '提示：插入 USB-C 并拨下 POWER 开关后执行上电自检（POST）' },
     ],
   };
 }
 
-const PIN_COLORS = [
-  '#ef4444',
-  '#f59e0b',
-  '#22c55e',
-  '#3b82f6',
-  '#a855f7',
-  '#ec4899',
-  '#14b8a6',
-  '#fb923c',
+export const PIN_COLORS = [
+  '#ff6b6b',
+  '#f5a524',
+  '#34d399',
+  '#4da3ff',
+  '#b388ff',
+  '#ff7ab8',
+  '#2dd4bf',
+  '#ff9f5a',
 ];
 
 const LEFT_HEADER: Array<{ label: string; gpio: number | null }> = [
@@ -116,11 +128,13 @@ const PIN_PITCH = 23;
 const LEFT_PIN_X = 398;
 const RIGHT_PIN_X = 682;
 
-interface PinCoord {
+export interface PinCoord {
   x: number;
   y: number;
   side: 'left' | 'right';
 }
+
+const PIN_COORDS = buildPinCoordMap();
 
 function buildPinCoordMap(): Map<number, PinCoord> {
   const map = new Map<number, PinCoord>();
@@ -140,7 +154,9 @@ function buildPinCoordMap(): Map<number, PinCoord> {
   return map;
 }
 
-const PIN_COORDS = buildPinCoordMap();
+export function pinCoordOf(pin: number): PinCoord | undefined {
+  return PIN_COORDS.get(pin);
+}
 
 export function gradePin(pin: number, caps: BoardCapabilities): PinGrade {
   if (caps.flashForbiddenPins.includes(pin)) return 'red';
@@ -164,6 +180,10 @@ function logLine(state: BenchState, kind: TerminalKind, text: string): void {
   if (state.terminal.length > 80) {
     state.terminal.splice(0, state.terminal.length - 80);
   }
+}
+
+export function appendTerminal(state: BenchState, kind: TerminalKind, text: string): void {
+  logLine(state, kind, text);
 }
 
 function computePhase(state: BenchState, result: PinRerouteResult): PowerPhase {
@@ -197,26 +217,125 @@ function renderPinGroup(
   caps: BoardCapabilities,
   wifiOn: boolean,
   adcConflictPins: Set<number>,
+  conflictPins: Set<number>,
 ): string {
   const grade = gradePin(gpio, caps);
   const isAdc2 = caps.adc2Pins.includes(gpio);
   const classes = ['pin', `grade-${grade}`];
   if (wifiOn && isAdc2) classes.push('adc2-blocked');
   if (adcConflictPins.has(gpio)) classes.push('adc2-conflict');
+  if (conflictPins.has(gpio)) classes.push('conflict-pin');
   if (FLASH_PINS.includes(gpio)) classes.push('pin-flash');
-  const labelX = side === 'left' ? x + 13 : x - 13;
+  const labelX = side === 'left' ? x + 14 : x - 14;
   const anchor = side === 'left' ? 'start' : 'end';
   return `
-    <g class="${classes.join(' ')}" data-pin="${gpio}" data-grade="${grade}">
-      <title>GPIO ${gpio} · ${
-        grade === 'green' ? '推荐安全脚' : grade === 'amber' ? '受限 / 启动敏感脚' : '绝对禁区（Flash SPI）'
-      }${isAdc2 ? ' · ADC2（Wi-Fi 开启时受限）' : ''}</title>
-      <circle cx="${x}" cy="${y}" r="9" class="pin-hit"/>
+    <g class="${classes.join(' ')}" data-pin="${gpio}" data-grade="${grade}" data-conflict="${
+      conflictPins.has(gpio) ? '1' : '0'
+    }" aria-label="GPIO ${gpio}">
+      <circle cx="${x}" cy="${y}" r="14" class="pin-hit"/>
+      <circle cx="${x}" cy="${y}" r="11" class="pin-magnet"/>
       <circle cx="${x}" cy="${y}" r="6.5" class="pin-hole"/>
       <circle cx="${x}" cy="${y}" r="2.8" class="pin-core"/>
       ${pinTagSvg(labelX, y + 3, String(gpio), 'pin-label', anchor)}
-      ${wifiOn && isAdc2 ? pinTagSvg(side === 'left' ? x + 13 : x - 13, y + 13, 'ADC2', 'pin-adc2-tag', anchor) : ''}
+      ${wifiOn && isAdc2 ? pinTagSvg(side === 'left' ? x + 14 : x - 14, y + 13, 'ADC2', 'pin-adc2-tag', anchor) : ''}
     </g>`;
+}
+
+function renderXrayLayer(
+  caps: BoardCapabilities,
+  wifiOn: boolean,
+  ldoCurrent: number,
+): string {
+  const strapping = new Set(Object.keys(caps.strappingPins).map((key) => Number(key)));
+  const tags = new Map<number, string[]>();
+  const push = (pin: number, tag: string) => {
+    const list = tags.get(pin) ?? [];
+    if (!list.includes(tag)) list.push(tag);
+    tags.set(pin, list);
+  };
+  for (const pin of caps.safeOutputPins) push(pin, 'OUT');
+  for (const pin of caps.inputOnlyPins) push(pin, 'IN');
+  for (const pin of strapping) push(pin, 'STRAP');
+  for (const pin of caps.adc1Pins) push(pin, 'ADC1');
+  for (const pin of caps.adc2Pins) push(pin, 'ADC2');
+  for (const pin of caps.flashForbiddenPins) push(pin, 'FLASH');
+
+  const traces: string[] = [];
+  const labels: string[] = [];
+  for (const [gpio, coord] of PIN_COORDS.entries()) {
+    const ctrlX = coord.side === 'left' ? coord.x - 110 : coord.x + 110;
+    const d = `M 540 170 C ${ctrlX} 170, ${ctrlX} ${coord.y}, ${coord.x} ${coord.y}`;
+    traces.push(`<path d="${d}" class="xray-trace"/>`);
+    const list = tags.get(gpio) ?? [];
+    if (list.length > 0 && !FLASH_PINS.includes(gpio)) {
+      const tx = coord.side === 'left' ? coord.x - 26 : coord.x + 26;
+      const anchor = coord.side === 'left' ? 'end' : 'start';
+      labels.push(
+        `<text x="${tx}" y="${coord.y + 2.5}" class="xray-tag" text-anchor="${anchor}">${list.join('·')}</text>`,
+      );
+    }
+  }
+  for (let i = 0; i < FLASH_PINS.length; i++) {
+    labels.push(
+      `<text x="${FLASH_PAD_X[i]}" y="${FLASH_PAD_Y - 12}" class="xray-tag xray-tag-flash" text-anchor="middle">FLASH</text>`,
+    );
+  }
+
+  // ① GPIO 6–11 内部 SPI Flash 斜纹警戒带 + 暗红走线
+  const flashTraces = FLASH_PINS.map((_, index) => {
+    const padX = FLASH_PAD_X[index];
+    const shieldX = 500 + index * 16;
+    return `<path d="M ${padX} ${FLASH_PAD_Y} C ${padX} 228, ${shieldX} 216, ${shieldX} 202" class="xray-flash-trace"/>`;
+  }).join('');
+  const flashLayer = `
+    <g class="xray-flash-layer">
+      <rect x="432" y="208" width="216" height="76" rx="8" fill="url(#xrayHatch)" class="xray-flash-band"/>
+      <rect x="432" y="208" width="216" height="76" rx="8" class="xray-flash-frame"/>
+      ${flashTraces}
+      <text x="540" y="224" class="xray-flash-title" text-anchor="middle">INTERNAL SPI FLASH · GPIO 6–11</text>
+    </g>`;
+
+  // ② 屏蔽罩射频区 → 全部 ADC2 引脚的共享虚线总线
+  const rfHub = { x: 540, y: 198 };
+  const rfBranches = caps.adc2Pins
+    .map((pin) => {
+      const coord = PIN_COORDS.get(pin);
+      if (!coord) return '';
+      const ctrlX = coord.side === 'left' ? coord.x - 120 : coord.x + 120;
+      const d = `M ${rfHub.x} ${rfHub.y} C ${ctrlX} ${rfHub.y}, ${ctrlX} ${coord.y}, ${coord.x} ${coord.y}`;
+      return `<path d="${d}" class="xray-rf-branch"/><circle cx="${coord.x}" cy="${coord.y}" r="4.2" class="xray-rf-node"/>`;
+    })
+    .join('');
+  const rfBusLayer = `
+    <g class="xray-rf-bus${wifiOn ? ' is-hot' : ''}">
+      <path d="M 540 156 L ${rfHub.x} ${rfHub.y}" class="xray-rf-trunk"/>
+      ${rfBranches}
+      <circle cx="${rfHub.x}" cy="${rfHub.y}" r="4.6" class="xray-rf-hub"/>
+      <text x="552" y="188" class="xray-rf-label">RF → ADC2 BUS${wifiOn ? ' · 抢占中' : ''}</text>
+    </g>`;
+
+  // ③ AMS1117 动态热成像光斑（安全 / 预警 / 过载）
+  const ldoSafe = Math.max(1, caps.ldoSafeMa);
+  const ratio = ldoCurrent / ldoSafe;
+  const thermalTier = ratio > 1 ? 'overload' : ratio > 0.8 ? 'warn' : 'safe';
+  const thermalLabel = thermalTier === 'overload' ? '过载' : thermalTier === 'warn' ? '预警' : '安全';
+  const thermalLayer = `
+    <g class="xray-thermal tier-${thermalTier}" data-thermal-tier="${thermalTier}">
+      <circle cx="492" cy="316" r="38" class="thermal-halo"/>
+      <circle cx="492" cy="316" r="24" class="thermal-ring"/>
+      <circle cx="492" cy="316" r="14" class="thermal-core"/>
+      <rect x="424" y="352" width="136" height="18" rx="4" class="xray-thermal-badge"/>
+      <text x="492" y="364.5" class="xray-thermal-label" text-anchor="middle">${thermalLabel} ${Math.round(
+        ldoCurrent,
+      )} mA / ${caps.ldoSafeMa} mA</text>
+    </g>`;
+
+  return `<g class="xray-layer" aria-hidden="true">
+    ${traces.join('')}${labels.join('')}
+    ${flashLayer}
+    ${rfBusLayer}
+    ${thermalLayer}
+  </g>`;
 }
 
 function renderBoardSvg(
@@ -242,7 +361,7 @@ function renderBoardSvg(
     if (pin.gpio !== null) return '';
     const y = PIN_Y_START + index * PIN_PITCH;
     return `<g class="pin pin-fixed"><circle cx="${LEFT_PIN_X}" cy="${y}" r="6.5" class="pin-hole"/><circle cx="${LEFT_PIN_X}" cy="${y}" r="2.8" class="pin-core"/>${pinTagSvg(
-      LEFT_PIN_X + 13,
+      LEFT_PIN_X + 14,
       y + 3,
       pin.label,
       'pin-label pin-label-fixed',
@@ -254,7 +373,7 @@ function renderBoardSvg(
     if (pin.gpio !== null) return '';
     const y = PIN_Y_START + index * PIN_PITCH;
     return `<g class="pin pin-fixed"><circle cx="${RIGHT_PIN_X}" cy="${y}" r="6.5" class="pin-hole"/><circle cx="${RIGHT_PIN_X}" cy="${y}" r="2.8" class="pin-core"/>${pinTagSvg(
-      RIGHT_PIN_X - 13,
+      RIGHT_PIN_X - 14,
       y + 3,
       pin.label,
       'pin-label pin-label-fixed',
@@ -273,6 +392,7 @@ function renderBoardSvg(
           caps,
           wifiOn,
           adcConflictPins,
+          conflictPins,
         ),
   ).join('');
 
@@ -287,15 +407,33 @@ function renderBoardSvg(
           caps,
           wifiOn,
           adcConflictPins,
+          conflictPins,
         ),
   ).join('');
 
   const flashPads = FLASH_PINS.map((pin, index) =>
-    renderPinGroup(pin, FLASH_PAD_X[index], FLASH_PAD_Y, 'right', caps, wifiOn, adcConflictPins),
+    renderPinGroup(
+      pin,
+      FLASH_PAD_X[index],
+      FLASH_PAD_Y,
+      'right',
+      caps,
+      wifiOn,
+      adcConflictPins,
+      conflictPins,
+    ),
   ).join('');
 
-  // 杜邦线：根据信号分配引脚画对应颜色线缆，汇聚到左右两侧插头
-  const sideSignals: Record<'left' | 'right', Array<{ signalId: string; peripheral: string; pin: number; color: string }>> = {
+  const batch = state.rerouteAnim;
+  // 切换面板或静音会重建 SVG，用文档动画时钟续播当前批次。
+  const elapsed = batch ? Number(document.timeline.currentTime) - batch.at : 0;
+  const animItems = batch?.items.map(item => ({ ...item, delay: item.delay - elapsed })) ?? [];
+
+  // 杜邦线：根据信号分配引脚画对应颜色硅胶线缆，汇聚到左右两侧插头
+  const sideSignals: Record<
+    'left' | 'right',
+    Array<{ signalId: string; peripheral: string; pin: number; color: string }>
+  > = {
     left: [],
     right: [],
   };
@@ -318,21 +456,57 @@ function renderBoardSvg(
     list.forEach((item, index) => {
       const coord = PIN_COORDS.get(item.pin);
       if (!coord) return;
-      const plugX = side === 'left' ? 322 : 758;
+      const plugX = side === 'left' ? 312 : 764;
       const plugY = startY + index * spacing + 40;
-      const ctrlOffset = side === 'left' ? -70 : 70;
-      const d = `M ${coord.x} ${coord.y} C ${coord.x + ctrlOffset} ${coord.y}, ${plugX - ctrlOffset} ${plugY}, ${plugX} ${plugY}`;
+      const ctrlOffset = side === 'left' ? -82 : 82;
+      const wirePath = (x: number, y: number) =>
+        `M ${x} ${y} C ${x + ctrlOffset} ${y}, ${plugX - ctrlOffset} ${plugY}, ${plugX} ${plugY}`;
+      const d = wirePath(coord.x, coord.y);
       const selected = state.selectedWire === item.signalId;
+      const anim = animItems.find((entry) => entry.signalId === item.signalId);
+      let styleAttr = '';
+      if (anim) {
+        const from = PIN_COORDS.get(anim.fromPin) ?? coord;
+        const liftY = Math.min(from.y, coord.y) - 78;
+        const midX = (from.x + coord.x) / 2;
+        const midY = (from.y + 2 * liftY + coord.y) / 4;
+        styleAttr = ` style="--wire-delay:${anim.delay}ms;
+          --start-path:path('${wirePath(from.x, from.y)}'); --mid-path:path('${wirePath(midX, midY)}');
+          --start-offset:translate(${from.x - coord.x}px,${from.y - coord.y}px);
+          --mid-offset:translate(${midX - coord.x}px,${midY - coord.y}px)"`;
+      }
       wireSvgParts.push(`
-        <g class="wire-group${selected ? ' is-selected' : ''}" data-wire-signal="${escapeHtml(item.signalId)}">
+        <g class="wire-group${selected ? ' is-selected' : ''}${anim ? ' is-rerouting' : ''}" data-wire-signal="${escapeHtml(
+          item.signalId,
+        )}"${styleAttr}>
+          <path d="${d}" class="wire-shadow"/>
           <path d="${d}" class="wire-line" stroke="${item.color}"/>
+          <path d="${d}" class="wire-glint" stroke="${item.color}"/>
+          <circle cx="${coord.x}" cy="${coord.y}" r="4.6" class="wire-pin-cap" fill="${item.color}"/>
           <rect x="${plugX - 9}" y="${plugY - 6}" width="18" height="12" rx="3" class="wire-plug" fill="${item.color}"/>
-          ${pinTagSvg(plugX, plugY - 10, item.signalId, 'wire-label', 'middle')}
+          ${pinTagSvg(plugX, plugY - 11, item.signalId, 'wire-label', 'middle')}
           <title>${escapeHtml(item.signalId)} · ${escapeHtml(item.peripheral)} · GPIO ${item.pin}</title>
         </g>`);
     });
   }
   const wiresSvg = wireSvgParts.join('');
+
+  const animSvg = animItems
+    .map((item) => {
+      const to = PIN_COORDS.get(item.toPin);
+      if (!to) return '';
+      const from = PIN_COORDS.get(item.fromPin) ?? to;
+      const arcY = Math.min(from.y, to.y) - 78;
+      const midX = (from.x + to.x) / 2;
+      const d = `M ${from.x} ${from.y} Q ${midX} ${arcY} ${to.x} ${to.y}`;
+      return `
+        <g class="reroute-anim" style="--wire-delay:${item.delay}ms">
+          <circle cx="${from.x}" cy="${from.y}" r="12" class="unplug-ring" stroke="${item.color}"/>
+          <path d="${d}" class="reroute-arc" stroke="${item.color}"/>
+          <circle cx="${to.x}" cy="${to.y}" r="16" class="land-pulse"/>
+        </g>`;
+    })
+    .join('');
 
   const arcSvg = [...conflictPins]
     .map((pin) => {
@@ -340,6 +514,7 @@ function renderBoardSvg(
       if (!coord) return '';
       return `
         <g class="pin-arc" transform="translate(${coord.x}, ${coord.y})">
+          <circle r="17" class="arc-ring"/>
           <circle r="14" class="arc-glow"/>
           <path d="M0 -3 L-6 -15 L0 -14 L-4 -27 L6 -16 L1 -17 L7 -3" class="arc-bolt"/>
           <path d="M2 2 L11 12 L5 12 L13 24 L2 16 L7 15 L0 4" class="arc-bolt arc-bolt-b"/>
@@ -352,7 +527,10 @@ function renderBoardSvg(
       ? `<g class="smoke-layer">
           ${[0, 1, 2, 3, 4]
             .map(
-              (i) => `<circle cx="${468 + i * 28}" cy="112" r="${12 + (i % 3) * 4}" class="smoke-puff" style="animation-delay:${i * 0.24}s"/>`,
+              (i) =>
+                `<circle cx="${468 + i * 28}" cy="112" r="${12 + (i % 3) * 4}" class="smoke-puff" style="animation-delay:${
+                  i * 0.24
+                }s"/>`,
             )
             .join('')}
         </g>`
@@ -369,40 +547,166 @@ function renderBoardSvg(
   const ledClass = phase === 'ok' ? 'led-ok' : phase === 'failed' ? 'led-fail' : 'led-off';
   const regClass = ldoHot && !extOn ? 'reg-heat is-hot' : extOn ? 'reg-heat is-cool' : 'reg-heat';
 
+  const ticks: string[] = [];
+  for (let i = 0; i <= 54; i++) {
+    const x = 30 + i * 19;
+    const major = i % 5 === 0;
+    ticks.push(`<line x1="${x}" y1="${major ? 522 : 528}" x2="${x}" y2="536" class="${major ? 'ruler-major' : ''}"/>`);
+  }
+  for (let i = 0; i <= 25; i++) {
+    const y = 18 + i * 20;
+    const major = i % 5 === 0;
+    ticks.push(`<line x1="${major ? 4 : 10}" y1="${y}" x2="16" y2="${y}" class="${major ? 'ruler-major' : ''}"/>`);
+  }
+
   return `
-    <svg class="bench-svg" viewBox="0 0 1080 540" role="img" aria-label="ESP32 开发板实验台">
+    <svg class="bench-svg" viewBox="0 0 1080 540" role="img" aria-label="ESP32 开发板与桌面控制盒">
       <defs>
         <linearGradient id="pcbGrad" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stop-color="#0f3d2c"/>
-          <stop offset="1" stop-color="#0a2a1f"/>
+          <stop offset="0" stop-color="#2b2f37"/>
+          <stop offset="0.55" stop-color="#1e2127"/>
+          <stop offset="1" stop-color="#181a1f"/>
         </linearGradient>
-        <linearGradient id="metalGrad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0" stop-color="#d8dde3"/>
-          <stop offset="1" stop-color="#8e979f"/>
+        <linearGradient id="pcbEdge" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stop-color="#4a505b"/>
+          <stop offset="1" stop-color="#0c0e12"/>
         </linearGradient>
+        <linearGradient id="goldGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stop-color="#F8D978"/>
+          <stop offset="0.5" stop-color="#e2b646"/>
+          <stop offset="1" stop-color="#C5911E"/>
+        </linearGradient>
+        <linearGradient id="metalGrad" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#f1f4f7"/>
+          <stop offset="0.28" stop-color="#b9c2cb"/>
+          <stop offset="0.5" stop-color="#e6ebf0"/>
+          <stop offset="0.74" stop-color="#98a3ae"/>
+          <stop offset="1" stop-color="#cfd6dd"/>
+        </linearGradient>
+        <linearGradient id="deckBody" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stop-color="#23282d"/>
+          <stop offset="1" stop-color="#12161a"/>
+        </linearGradient>
+        <linearGradient id="deckInner" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stop-color="#171c20"/>
+          <stop offset="1" stop-color="#0e1215"/>
+        </linearGradient>
+        <radialGradient id="lampGrad" cx="0.5" cy="0.32" r="0.75">
+          <stop offset="0" stop-color="#2a4a3f" stop-opacity="0.5"/>
+          <stop offset="0.55" stop-color="#16261f" stop-opacity="0.25"/>
+          <stop offset="1" stop-color="#060c0a" stop-opacity="0.72"/>
+        </radialGradient>
         <radialGradient id="hotGrad">
           <stop offset="0" stop-color="#ffb347" stop-opacity="0.95"/>
           <stop offset="0.5" stop-color="#ff5a1f" stop-opacity="0.65"/>
           <stop offset="1" stop-color="#ff5a1f" stop-opacity="0"/>
         </radialGradient>
-        <filter id="glow" x="-60%" y="-60%" width="220%" height="220%">
+        <radialGradient id="xrayBlueGrad" cx="0.5" cy="0.45" r="0.72">
+          <stop offset="0" stop-color="#123c78" stop-opacity="0.95"/>
+          <stop offset="0.6" stop-color="#0a2348" stop-opacity="0.95"/>
+          <stop offset="1" stop-color="#051124" stop-opacity="0.98"/>
+        </radialGradient>
+        <pattern id="xrayHatch" width="10" height="10" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <rect width="10" height="10" fill="#7f1d1d" fill-opacity="0.34"/>
+          <line x1="0" y1="0" x2="0" y2="10" stroke="#ff4d4d" stroke-opacity="0.68" stroke-width="3.2"/>
+        </pattern>
+        <pattern id="brushPattern" width="6" height="3" patternUnits="userSpaceOnUse">
+          <line x1="0" y1="0.5" x2="6" y2="0.5" stroke="#ffffff" stroke-opacity="0.16" stroke-width="0.6"/>
+          <line x1="0" y1="2.2" x2="6" y2="2.2" stroke="#000000" stroke-opacity="0.12" stroke-width="0.5"/>
+        </pattern>
+        <filter id="boardShadow" x="-30%" y="-30%" width="160%" height="170%">
+          <feDropShadow dx="0" dy="16" stdDeviation="10" flood-color="#000000" flood-opacity="0.6"/>
+          <feDropShadow dx="0" dy="4" stdDeviation="2" flood-color="#000000" flood-opacity="0.5"/>
+        </filter>
+        <filter id="deckShadow" x="-30%" y="-30%" width="160%" height="170%">
+          <feDropShadow dx="0" dy="12" stdDeviation="8" flood-color="#000000" flood-opacity="0.55"/>
+        </filter>
+        <filter id="shieldShadow" x="-30%" y="-30%" width="160%" height="170%">
+          <feDropShadow dx="0" dy="5" stdDeviation="3.5" flood-color="#000000" flood-opacity="0.55"/>
+        </filter>
+        <filter id="softGlow" x="-80%" y="-80%" width="260%" height="260%">
           <feGaussianBlur stdDeviation="3" result="blur"/>
           <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
         </filter>
       </defs>
 
-      <!-- 桌面 -->
-      <rect x="0" y="0" width="1080" height="540" rx="14" class="bench-desk"/>
-      <g class="desk-grid">
-        ${Array.from({ length: 9 }, (_, i) => `<line x1="${120 + i * 100}" y1="14" x2="${120 + i * 100}" y2="526"/>`).join('')}
-        ${Array.from({ length: 6 }, (_, i) => `<line x1="12" y1="${90 + i * 80}" x2="1068" y2="${90 + i * 80}"/>`).join('')}
+      <rect x="0" y="0" width="1080" height="540" fill="url(#lampGrad)"/>
+      <g class="mat-rulers">${ticks.join('')}</g>
+
+      <!-- 桌面拟物控制盒 -->
+      <g class="control-deck">
+        <rect x="26" y="30" width="268" height="436" rx="16" class="deck-body" filter="url(#deckShadow)"/>
+        <rect x="34" y="38" width="252" height="420" rx="12" class="deck-inner"/>
+        <circle cx="48" cy="52" r="3" class="deck-screw"/><circle cx="272" cy="52" r="3" class="deck-screw"/>
+        <circle cx="48" cy="444" r="3" class="deck-screw"/><circle cx="272" cy="444" r="3" class="deck-screw"/>
+        <text x="160" y="59" class="deck-title" text-anchor="middle">CONTROL DECK</text>
+        <text x="160" y="73" class="deck-sublabel" text-anchor="middle">POWER · RF · FLASH · 5V</text>
+
+        <!-- POWER 船型开关 -->
+        <g class="power-rocker ${state.switchOn ? 'is-on' : 'is-off'}" data-bench-action="power-switch" role="button" aria-label="船型电源开关">
+          <rect x="48" y="94" width="86" height="132" rx="9" class="rocker-housing"/>
+          <rect x="58" y="104" width="66" height="112" rx="5" class="rocker-well"/>
+          <polygon points="64,110 118,110 118,156 64,164" class="rocker-half rocker-top"/>
+          <polygon points="64,164 118,156 118,206 64,206" class="rocker-half rocker-bottom"/>
+          <text x="91" y="140" class="rocker-symbol" text-anchor="middle">I</text>
+          <text x="91" y="192" class="rocker-symbol" text-anchor="middle">O</text>
+          <circle cx="91" cy="175" r="4" class="rocker-indicator"/>
+          <text x="91" y="246" class="deck-label" text-anchor="middle">POWER 电源</text>
+          <text x="91" y="260" class="deck-sublabel" text-anchor="middle">${state.switchOn ? 'ON · 已上电' : 'OFF · 断电接线'}</text>
+        </g>
+
+        <!-- Wi-Fi RF 拨码开关 -->
+        <g class="rf-switch ${wifiOn ? 'is-on' : ''}" data-bench-action="wifi" role="button" aria-label="Wi-Fi RF 开关" aria-pressed="${wifiOn ? 'true' : 'false'}">
+          <rect x="148" y="94" width="124" height="64" rx="8" class="deck-module"/>
+          <text x="160" y="112" class="deck-label">Wi-Fi RF</text>
+          <text x="260" y="112" class="deck-sublabel" text-anchor="end">2.4GHz</text>
+          <rect x="160" y="126" width="40" height="18" rx="9" class="toggle-track-svg"/>
+          <circle cx="${wifiOn ? 190 : 170}" cy="135" r="7" class="toggle-thumb-svg"/>
+          <text x="260" y="142" class="deck-sublabel ${wifiOn ? 'txt-on' : ''}" text-anchor="end">${wifiOn ? 'ON' : 'OFF'}</text>
+        </g>
+
+        <!-- 模拟烧录按钮 -->
+        <g class="flash-btn" data-bench-action="flash" role="button" aria-label="模拟烧录固件">
+          <rect x="148" y="170" width="124" height="56" rx="8" class="deck-module flash-module"/>
+          <circle cx="167" cy="198" r="5.5" class="flash-led"/>
+          <text x="182" y="194" class="deck-label">FLASH 烧录</text>
+          <text x="182" y="208" class="deck-sublabel">esptool 模拟</text>
+        </g>
+
+        <!-- 外接 5V 模块 -->
+        <g class="ext-module ${extOn ? 'is-on' : ''}" data-bench-action="ext5v" role="button" aria-label="切换外接 5V 供电">
+          <rect x="48" y="300" width="224" height="132" rx="10" class="ext-housing"/>
+          <text x="160" y="322" class="deck-label" text-anchor="middle">外接独立 5V 模块</text>
+          <text x="160" y="337" class="deck-sublabel" text-anchor="middle">${extOn ? 'ON · 独立供电 + 共地 GND' : 'OFF · 板载 USB 5V 供电'}</text>
+          <circle cx="92" cy="376" r="11" class="ext-term"/>
+          <text x="92" y="400" class="ext-term-label" text-anchor="middle">5V+</text>
+          <circle cx="132" cy="376" r="11" class="ext-term"/>
+          <text x="132" y="400" class="ext-term-label" text-anchor="middle">GND</text>
+          <rect x="176" y="362" width="72" height="30" rx="5" class="ext-switch"/>
+          <text x="212" y="382" class="rocker-symbol ext-switch-text" text-anchor="middle">${extOn ? 'I' : 'O'}</text>
+          <text x="160" y="420" class="deck-sublabel" text-anchor="middle">点击模块或下方按钮切换供电路由</text>
+        </g>
       </g>
 
-      <!-- 开发板 PCB -->
+      <!-- X-Ray 深蓝红外底色（常态透明，透视态 300ms 淡入） -->
+      <rect x="358" y="8" width="364" height="448" rx="20" fill="url(#xrayBlueGrad)" class="xray-ir-bg"/>
+
+      <!-- 开发板：哑光炭黑 PCB -->
       <rect x="370" y="20" width="340" height="424" rx="14" class="pcb-board"/>
-      <rect x="378" y="28" width="324" height="408" rx="10" class="pcb-inner"/>
-      <circle cx="386" cy="36" r="3" class="pcb-mount"/><circle cx="694" cy="36" r="3" class="pcb-mount"/>
-      <circle cx="386" cy="428" r="3" class="pcb-mount"/><circle cx="694" cy="428" r="3" class="pcb-mount"/>
+      <rect x="373" y="23" width="334" height="418" rx="12" class="pcb-inner"/>
+      <rect x="378" y="28" width="324" height="408" rx="10" class="pcb-silk"/>
+      <circle cx="386" cy="36" r="3.4" class="pcb-mount"/><circle cx="694" cy="36" r="3.4" class="pcb-mount"/>
+      <circle cx="386" cy="428" r="3.4" class="pcb-mount"/><circle cx="694" cy="428" r="3.4" class="pcb-mount"/>
+
+      <!-- 板内沉金走线 -->
+      <g class="pcb-traces">
+        <path d="M 500 200 C 470 220, 430 190, 398 160"/>
+        <path d="M 580 200 C 620 220, 660 190, 682 160"/>
+        <path d="M 500 350 C 460 370, 420 330, 398 320"/>
+        <path d="M 580 350 C 630 380, 660 350, 682 340"/>
+        <path d="M 430 60 H 460 V 100 H 500"/>
+        <path d="M 650 60 H 620 V 100 H 580"/>
+      </g>
 
       <!-- PCB 天线 -->
       <g class="pcb-antenna">
@@ -411,11 +715,17 @@ function renderBoardSvg(
         <path d="M444 42 V74 M462 42 V74 M480 42 V74 M498 42 V74 M516 42 V74 M534 42 V74 M552 42 V74 M570 42 V74 M588 42 V74 M606 42 V74 M624 42 V74" class="antenna-trace"/>
       </g>
 
-      <!-- ESP-WROOM-32 金属屏蔽罩 -->
-      <rect x="462" y="102" width="154" height="98" rx="8" fill="url(#metalGrad)" class="shield"/>
-      <text x="539" y="146" class="shield-title" text-anchor="middle">ESP-WROOM-32</text>
-      <text x="539" y="164" class="shield-sub" text-anchor="middle">Wi-Fi + BT · 2.4GHz</text>
-      <text x="539" y="182" class="shield-sub" text-anchor="middle">ESP32-D0WD-V3</text>
+      <!-- ESP-WROOM-32 拉丝金属屏蔽罩 -->
+      <g class="shield-group" filter="url(#shieldShadow)">
+        <rect x="458" y="98" width="164" height="104" rx="8" fill="url(#metalGrad)" class="shield"/>
+        <rect x="458" y="98" width="164" height="104" rx="8" fill="url(#brushPattern)" class="shield-brush"/>
+        <rect x="462" y="102" width="156" height="4" rx="2" class="shield-highlight"/>
+        <circle cx="468" cy="108" r="2.4" class="shield-screw"/><circle cx="612" cy="108" r="2.4" class="shield-screw"/>
+        <circle cx="468" cy="192" r="2.4" class="shield-screw"/><circle cx="612" cy="192" r="2.4" class="shield-screw"/>
+        <text x="540" y="143" class="shield-title" text-anchor="middle">ESP-WROOM-32</text>
+        <text x="540" y="160" class="shield-sub" text-anchor="middle">Wi-Fi + BT · 2.4GHz</text>
+        <text x="540" y="176" class="shield-sub" text-anchor="middle">ESP32-D0WD-V3</text>
+      </g>
 
       <!-- 特殊引脚标注 -->
       <g class="special-pins">
@@ -425,8 +735,8 @@ function renderBoardSvg(
 
       <!-- Flash SPI 禁区 6-11 -->
       <g class="flash-zone">
-        <rect x="448" y="222" width="178" height="46" rx="6" class="flash-zone-bg"/>
-        <text x="537" y="217" class="flash-zone-label" text-anchor="middle">FLASH SPI 禁区 · GPIO 6–11</text>
+        <rect x="448" y="222" width="178" height="48" rx="6" class="flash-zone-bg"/>
+        <text x="537" y="216" class="flash-zone-label" text-anchor="middle">FLASH SPI 禁区 · GPIO 6–11</text>
         ${flashPads}
       </g>
 
@@ -459,54 +769,34 @@ function renderBoardSvg(
         ${leftFixed}${rightFixed}${leftGpio}${rightGpio}
       </g>
 
-      <!-- 板载 LED 与电源 -->
+      ${renderXrayLayer(caps, wifiOn, ldoCurrent)}
+
+      <!-- 板载 RF 与电源 -->
       <g class="rf-layer">${rfSvg}</g>
 
       <!-- USB-C 插头（可点击插拔） -->
       <g class="usb-group ${state.plugged ? 'is-plugged' : 'is-unplugged'}" data-bench-action="usb-plug"
          transform="${state.plugged ? 'translate(0,0)' : 'translate(108, 46)'}">
-        <rect x="478" y="416" width="124" height="74" fill="transparent" class="hit-area"/>
-        <rect x="505" y="440" width="70" height="30" rx="7" class="usb-body"/>
-        <rect x="516" y="434" width="48" height="8" rx="3" class="usb-metal"/>
-        <rect x="520" y="449" width="40" height="5" rx="2" class="usb-slot"/>
-        <path d="M575 455 C 660 465, 760 508, 900 508 L 1010 508" class="usb-cable"/>
+        <rect x="478" y="414" width="124" height="78" fill="transparent" class="hit-area"/>
+        <rect x="505" y="438" width="70" height="30" rx="7" class="usb-body"/>
+        <rect x="516" y="432" width="48" height="8" rx="3" class="usb-metal"/>
+        <rect x="520" y="447" width="40" height="5" rx="2" class="usb-slot"/>
+        <path d="M575 453 C 660 463, 760 508, 900 508 L 1010 508" class="usb-cable"/>
+        <path d="M575 451 C 660 461, 760 505, 900 505 L 1010 505" class="usb-cable-glint"/>
         <text x="540" y="488" class="usb-label" text-anchor="middle">${state.plugged ? 'USB-C 已插入' : 'USB-C 拔出（点击插入）'}</text>
       </g>
 
       <!-- 杜邦线 -->
       <g class="wires-layer">${wiresSvg}</g>
+      <g class="reroute-anim-layer">${animSvg}</g>
 
       <!-- 电弧 / 烟雾 -->
       <g class="arc-layer">${arcSvg}</g>
       ${smokeSvg}
 
-      <!-- 船型电源开关 -->
-      <g class="power-rocker ${state.switchOn ? 'is-on' : 'is-off'}" data-bench-action="power-switch">
-        <rect x="118" y="64" width="100" height="150" rx="10" class="rocker-housing"/>
-        <rect x="130" y="78" width="76" height="122" rx="6" class="rocker-well"/>
-        <polygon points="136,84 200,84 200,136 136,146" class="rocker-half rocker-top"/>
-        <polygon points="136,146 200,136 200,194 136,194" class="rocker-half rocker-bottom"/>
-        <text x="168" y="118" class="rocker-symbol" text-anchor="middle">I</text>
-        <text x="168" y="178" class="rocker-symbol" text-anchor="middle">O</text>
-        <circle cx="168" cy="162" r="4" class="rocker-indicator"/>
-        <text x="168" y="236" class="bench-label" text-anchor="middle">船型电源开关</text>
-        <text x="168" y="252" class="bench-sublabel" text-anchor="middle">${state.switchOn ? 'ON · 已拨下' : 'OFF · 断电接线'}</text>
-      </g>
-
-      <!-- 外接 5V 独立电源模块 -->
-      <g class="ext-module ${extOn ? 'is-on' : ''}" data-bench-action="ext5v">
-        <rect x="64" y="360" width="214" height="118" rx="10" class="ext-housing"/>
-        <text x="171" y="386" class="bench-label" text-anchor="middle">外部独立 5V 电源模块</text>
-        <text x="171" y="403" class="bench-sublabel" text-anchor="middle">${extOn ? 'ON · 独立供电 + 共地 GND' : 'OFF · 由板载 USB 5V 供电'}</text>
-        <circle cx="104" cy="432" r="11" class="ext-term"/> <text x="104" y="461" class="ext-term-label" text-anchor="middle">5V+</text>
-        <circle cx="150" cy="432" r="11" class="ext-term"/> <text x="150" y="461" class="ext-term-label" text-anchor="middle">GND</text>
-        <rect x="188" y="418" width="64" height="28" rx="5" class="ext-switch"/>
-        <text x="220" y="437" class="rocker-symbol ext-switch-text" text-anchor="middle">${extOn ? 'I' : 'O'}</text>
-        <text x="171" y="474" class="bench-sublabel" text-anchor="middle">点击模块或右侧按钮切换拓扑</text>
-      </g>
       ${
         extOn
-          ? `<path d="M 150 432 C 230 470, 320 420, 398 390" class="ground-wire"/>
+          ? `<path d="M 132 376 C 220 444, 320 430, 398 390" class="ground-wire"/>
              <text x="268" y="446" class="ground-wire-label" text-anchor="middle">共地 GND</text>`
           : ''
       }
@@ -519,13 +809,10 @@ function renderTerminal(state: BenchState): string {
     .join('\n');
 }
 
-function renderSensors(
-  config: HardwareProjectConfig,
-  caps: BoardCapabilities,
-): string {
+function renderSensors(config: HardwareProjectConfig, caps: BoardCapabilities): string {
   const adcSignals = config.signals.filter((signal) => signal.mode === 'ADC');
   if (adcSignals.length === 0) {
-    return '<div class="bench-empty">当前配置没有 ADC 传感器；切到预设 1 / 2 观察 Wi-Fi 开启时 ADC2 读数归零断流。</div>';
+    return '<div class="bench-empty">当前配置没有 ADC 传感器。</div>';
   }
   return adcSignals
     .map((signal) => {
@@ -542,7 +829,7 @@ function renderSensors(
             <span class="sensor-unit">${dead ? '断流' : '%'}</span>
           </div>
           <div class="sensor-bar"><i data-sensor-bar style="width:${dead ? 0 : base}%"></i></div>
-          ${dead ? '<div class="sensor-dead-note">Wi-Fi 射频抢占 ADC2，采样随机失败，数值归零断流</div>' : ''}
+          ${dead ? '<div class="sensor-dead-note">Wi-Fi 射频抢占 ADC2，采样归零断流</div>' : ''}
         </div>`;
     })
     .join('');
@@ -562,7 +849,6 @@ function renderBenchHtml(
   const ldoOver = conflicts.some((item) => item.conflictType === 'LDO_OVERCURRENT');
   const extOn = state.extPower5V;
   const muted = isMuted();
-  const canReroute = !result.unsat && config.signals.length > 0 && result.pinsHeader.length > 0;
   const phaseLabel =
     phase === 'ok'
       ? '自检通过 · 绿灯平稳'
@@ -583,7 +869,9 @@ function renderBenchHtml(
         <button class="wire-item${selected ? ' is-selected' : ''}" type="button"
           data-wire-id="${escapeHtml(signal.signalId)}"
           style="--wire-color:${color}"
-          title="拖到排针，或点选后再点排针：${escapeHtml(signal.peripheral)} · ${escapeHtml(signal.macroName)}">
+          title="先点外设针脚，再点板子排针（也可直接拖拽）：${escapeHtml(signal.peripheral)} · ${escapeHtml(
+            signal.macroName,
+          )}">
           <span class="wire-swatch"></span>
           <span class="wire-item-name">${escapeHtml(signal.signalId)}</span>
           <span class="wire-item-pin">GPIO ${signal.assignedPin}</span>
@@ -594,95 +882,75 @@ function renderBenchHtml(
   const tray =
     config.signals.length > 0
       ? `<div class="wire-list">${wireItems}</div>`
-      : '<div class="bench-empty">当前配置无外设信号；导入自定义清单或跑一次代码体检舱后再来接线。</div>';
+      : '<div class="bench-empty">当前配置无外设信号；到右侧「AI 代码体检」扫描代码或导入硬件清单后再接线。</div>';
 
   return `
-    <section class="workbench${state.selectedWire ? ' grading-on' : ''}" data-power-state="${phase}" data-wifi="${wifiOn ? 'on' : 'off'}"
-      data-ext-power="${extOn ? 'on' : 'off'}" data-muted="${muted ? 'on' : 'off'}">
+    <section class="workbench${state.selectedWire ? ' grading-on' : ''}${state.xray ? ' xray-on' : ''}"
+      data-power-state="${phase}" data-wifi="${wifiOn ? 'on' : 'off'}"
+      data-ext-power="${extOn ? 'on' : 'off'}" data-muted="${muted ? 'on' : 'off'}" data-xray="${state.xray ? 'on' : 'off'}">
       <div class="bench-head">
         <div class="bench-title">
-          <span class="bench-title-main">ESP32 硬件实验台</span>
-          <span class="bench-title-sub">拟物开发板 · 2D 矢量绘制 · 内核驱动状态机</span>
+          <span class="bench-title-main">ESP32 HARDWARE BENCH</span>
+          <span class="bench-title-sub">切割垫工作台 · 2D 矢量拟物 · 内核驱动状态机</span>
         </div>
         <div class="bench-head-right">
-          <span class="bench-phase-badge phase-${phase}">${escapeHtml(phaseLabel)}</span>
           <span class="bench-legend">
-            <span class="legend-item"><i class="legend-dot grade-green"></i>推荐安全脚</span>
-            <span class="legend-item"><i class="legend-dot grade-amber"></i>受限 / 启动敏感</span>
+            <span class="legend-item"><i class="legend-dot grade-green"></i>安全输出</span>
+            <span class="legend-item"><i class="legend-dot grade-amber"></i>受限/启动敏感</span>
             <span class="legend-item"><i class="legend-dot grade-red"></i>绝对禁区</span>
           </span>
+          <span class="bench-phase-badge phase-${phase}">${escapeHtml(phaseLabel)}</span>
         </div>
       </div>
-      <div class="bench-body">
-        <div class="bench-stage">
-          <div class="bench-svg-wrap">${renderBoardSvg(config, caps, result, state, phase)}</div>
-          <div class="wire-tray">
-            <div class="wire-tray-head">
-              <span>杜邦线束</span>
-              <span class="wire-tray-hint">抓起杜邦线准备插针时，两侧排针按内核能力表亮起 绿 / 琥珀 / 红；可硬插红区复现炸板</span>
-            </div>
-            ${tray}
+      <div class="bench-svg-wrap">${renderBoardSvg(config, caps, result, state, phase)}</div>
+      <div class="stage-bottom">
+        <div class="wire-tray">
+          <div class="wire-tray-head">
+            <span>外设杜邦线束</span>
+            <span class="wire-tray-hint">两步点击：先点外设针脚 → 再点排针（或直接拖拽）；悬停任意 GPIO 查看人话避坑提示</span>
           </div>
+          ${tray}
         </div>
-        <aside class="bench-side">
-          <div class="bench-controls">
-            <button class="btn bench-btn" type="button" data-bench-action="flash">模拟烧录固件</button>
-            <button class="btn bench-toggle${wifiOn ? ' is-on' : ''}" type="button" data-bench-action="wifi"
-              data-wifi-switch aria-pressed="${wifiOn ? 'true' : 'false'}">
-              <span class="toggle-label">开启 Wi-Fi</span>
-              <span class="toggle-track"><span class="toggle-thumb"></span></span>
-              <span class="toggle-state">${wifiOn ? 'ON' : 'OFF'}</span>
+        <div class="stage-console">
+          <div class="bench-meter${ldoHot && !extOn ? ' is-hot' : extOn ? ' is-cool' : ''}" data-ldo-meter>
+            <div class="meter-head">
+              <span>3.3V LDO 供电拓扑</span>
+              <span class="meter-tag">${extOn ? '外部独立 5V + 共地' : ldoHot ? '过流告警' : '板载 LDO'}</span>
+            </div>
+            <div class="meter-row">
+              <span>峰值电流</span>
+              <strong data-ldo-current>${ldoCurrent.toFixed(0)} / ${caps.ldoSafeMa} mA</strong>
+            </div>
+            <div class="meter-bar"><i style="width:${Math.min(100, (ldoCurrent / Math.max(1, caps.ldoSafeMa)) * 100).toFixed(1)}%"></i></div>
+            <div class="meter-row">
+              <span>AMS1117 温度</span>
+              <strong data-reg-temp>${temp}°C</strong>
+            </div>
+            ${
+              ldoOver && !extOn
+                ? '<div class="meter-alert">LDO 过流（LDO_OVERCURRENT），继续供电将热击穿。</div>'
+                : extOn
+                  ? '<div class="meter-ok">外部 5V 独立供电 + 共地已完成，热斑降温。</div>'
+                  : ''
+            }
+            <button class="btn bench-btn bench-btn-small" type="button" data-bench-action="ext5v">
+              ${extOn ? '恢复板载 3.3V LDO 供电' : '切到外部独立供电 + 共地'}
             </button>
-            <button class="btn bench-btn bench-btn-accent" type="button" data-bench-action="reroute"${
-              canReroute ? '' : ' disabled'
-            }>一键避坑重连</button>
-            <button class="btn bench-btn" type="button" data-bench-action="mute" data-mute-switch aria-pressed="${
-              muted ? 'true' : 'false'
-            }">${muted ? '音效：静音' : '音效：开启'}</button>
-            <button class="btn bench-btn" type="button" data-bench-action="open-code">代码体检舱</button>
           </div>
 
-          <div class="bench-panels">
-            <div class="bench-meter${ldoHot && !extOn ? ' is-hot' : extOn ? ' is-cool' : ''}" data-ldo-meter>
-              <div class="meter-head">
-                <span>3.3V LDO 供电拓扑</span>
-                <span class="meter-tag">${extOn ? '外部独立 5V + 共地' : ldoHot ? '过流告警' : '板载 LDO'}</span>
-              </div>
-              <div class="meter-row">
-                <span>峰值电流</span>
-                <strong data-ldo-current>${ldoCurrent.toFixed(0)} / ${caps.ldoSafeMa} mA</strong>
-              </div>
-              <div class="meter-bar"><i style="width:${Math.min(100, (ldoCurrent / Math.max(1, caps.ldoSafeMa)) * 100).toFixed(1)}%"></i></div>
-              <div class="meter-row">
-                <span>AMS1117 温度</span>
-                <strong data-reg-temp>${temp}°C</strong>
-              </div>
-              ${
-                ldoOver && !extOn
-                  ? '<div class="meter-alert">多舵机/继电器拉载导致 LDO 过流（LDO_OVERCURRENT），继续供电将热击穿。</div>'
-                  : extOn
-                    ? '<div class="meter-ok">外部 5V 独立供电 + 共地已完成，电流热斑降温。</div>'
-                    : ''
-              }
-              <button class="btn bench-btn bench-btn-small" type="button" data-bench-action="ext5v">
-                ${extOn ? '恢复板载 3.3V LDO 供电' : '切到外部独立供电 + 共地'}
-              </button>
-            </div>
-
-            <div class="bench-sensors">
-              <div class="meters-label">传感器实时读数（ADC）</div>
-              ${renderSensors(config, caps)}
-            </div>
+          <div class="bench-sensors">
+            <div class="meters-label">传感器实时读数（ADC）</div>
+            ${renderSensors(config, caps)}
           </div>
 
           <div class="bench-terminal">
             <div class="terminal-bar">
               <span class="terminal-led"></span>
-              <span>ESP32 RETRO TERMINAL · COM3 · 115200 8N1</span>
+              <span>ESP32 TERMINAL · COM3 · 115200 8N1</span>
             </div>
             <pre class="terminal-body" data-terminal>${renderTerminal(state)}</pre>
           </div>
-        </aside>
+        </div>
       </div>
     </section>`;
 }
@@ -697,7 +965,11 @@ function clearActiveListeners(): void {
   }
 }
 
-function startSensorTimer(root: HTMLElement, config: HardwareProjectConfig, caps: BoardCapabilities): void {
+function startSensorTimer(
+  root: HTMLElement,
+  config: HardwareProjectConfig,
+  caps: BoardCapabilities,
+): void {
   if (sensorTimer !== null) {
     window.clearInterval(sensorTimer);
     sensorTimer = null;
@@ -735,9 +1007,13 @@ function runSelfTestLog(host: BenchHost, state: BenchState): void {
   } else {
     const types = [...new Set(conflicts.map((item) => item.conflictType))].join(', ');
     logLine(state, 'err', `POST FAIL · 内核检出 ${conflicts.length} 项引脚冲突：${types}`);
-    logLine(state, 'err', `受影响引脚：${[
-      ...new Set(conflicts.flatMap((item) => item.pins.map((pin) => `GPIO ${pin}`))),
-    ].join(', ')} · 电弧 / 冒烟`);
+    logLine(
+      state,
+      'err',
+      `受影响引脚：${[...new Set(conflicts.flatMap((item) => item.pins.map((pin) => `GPIO ${pin}`)))].join(
+        ', ',
+      )} · 电弧 / 冒烟`,
+    );
   }
 }
 
@@ -745,7 +1021,7 @@ function handleFlash(host: BenchHost, state: BenchState): void {
   const result = host.getResult();
   logLine(state, 'cmd', '> esptool.py --chip esp32 --port COM3 write_flash 0x10000 firmware.bin');
   if (!state.plugged || !state.switchOn) {
-    logLine(state, 'err', 'esptool: 未检测到串口供电，请先插入 USB-C 并拨下船型电源开关');
+    logLine(state, 'err', 'esptool: 未检测到串口供电，请先插入 USB-C 并拨下 POWER 开关');
     host.refresh();
     return;
   }
@@ -767,6 +1043,58 @@ function handleFlash(host: BenchHost, state: BenchState): void {
   host.refresh();
 }
 
+interface PinHint {
+  grade: PinGrade;
+  gradeLabel: string;
+  tags: string[];
+  risk: string;
+}
+
+const STRAP_HUMAN: Record<number, string> = {
+  0: 'BOOT 按键脚：上电被拉低会直接进入下载模式，无法正常启动。',
+  2: '烧录 strapping 脚：下载时必须悬空/低电平，接外设容易导致烧录失败。',
+  12: 'MTDI strapping：上电拉高会把 Flash 电压切到 1.8V，直接启动失败。',
+  15: 'MTDO 启动日志脚：上电电平异常会导致启动日志乱码或反复重启。',
+};
+
+export function describePin(pin: number, caps: BoardCapabilities): PinHint {
+  const grade = gradePin(pin, caps);
+  const strapping = new Set(Object.keys(caps.strappingPins).map((key) => Number(key)));
+  const tags: string[] = [];
+  const isFlash = caps.flashForbiddenPins.includes(pin);
+  const isInputOnly = caps.inputOnlyPins.includes(pin);
+  const isStrap = strapping.has(pin);
+  const isAdc1 = caps.adc1Pins.includes(pin);
+  const isAdc2 = caps.adc2Pins.includes(pin);
+  const isSafe = caps.safeOutputPins.includes(pin);
+  if (isFlash) tags.push('FLASH 禁区');
+  if (isInputOnly) tags.push('只读输入');
+  if (isStrap) tags.push('STRAPPING');
+  if (isAdc1) tags.push('ADC1');
+  if (isAdc2) tags.push('ADC2');
+  if (isSafe) tags.push('推荐输出');
+  if (isSafe && !isInputOnly && !isStrap && !isFlash) tags.push('PWM');
+
+  let risk: string;
+  if (isFlash) {
+    risk = 'Flash SPI 专用脚：接外设上电直接无法启动，严重时烧毁 Flash。';
+  } else if (isStrap) {
+    risk = STRAP_HUMAN[pin] ?? caps.strappingPins[String(pin)] ?? '启动敏感脚，上电电平会改变启动模式。';
+  } else if (isInputOnly) {
+    risk = '只读输入脚：没有输出驱动，接舵机/继电器不会动作；只能做 ADC1 或数字输入。';
+  } else if (isAdc2) {
+    risk = 'ADC2 通道：开启 Wi-Fi 后采样被射频抢占，读数会归零断流。';
+  } else if (isSafe) {
+    risk = isAdc1
+      ? '推荐安全脚：PWM / I2C / 数字输出都稳妥，也可作 ADC1 模拟输入。'
+      : '推荐安全脚：PWM / I2C / 数字输出都稳妥，可放心接线。';
+  } else {
+    risk = '可用但需核对复用功能与启动电平，避免与板载外设冲突。';
+  }
+  const gradeLabel = grade === 'green' ? '安全' : grade === 'amber' ? '受限' : '禁区';
+  return { grade, gradeLabel, tags, risk };
+}
+
 export function mountWorkbench(root: HTMLElement, host: BenchHost, state: BenchState): void {
   clearActiveListeners();
   if (sensorTimer !== null) {
@@ -786,6 +1114,27 @@ export function mountWorkbench(root: HTMLElement, host: BenchHost, state: BenchS
   const terminalEl = root.querySelector<HTMLElement>('[data-terminal]');
   if (terminalEl) terminalEl.scrollTop = terminalEl.scrollHeight;
 
+  const batch = state.rerouteAnim;
+  if (batch) {
+    const pulses = root.querySelectorAll<SVGCircleElement>('.reroute-anim .land-pulse');
+    pulses.forEach((pulse, index) => {
+      if (index < batch.landed) return;
+      pulse.addEventListener('animationstart', () => {
+        if (!pulse.isConnected || state.rerouteAnim !== batch) return;
+        batch.landed++;
+        playReroute(index);
+        if (batch.landed !== pulses.length) return;
+        state.rerouteAnim = null;
+        logLine(state, 'ok', `重连完成 · 残余冲突 ${result.postConflicts.length} · 落针动画结束`);
+        if (terminalEl) {
+          terminalEl.innerHTML = renderTerminal(state);
+          terminalEl.scrollTop = terminalEl.scrollHeight;
+        }
+        host.refresh();
+      }, { once: true });
+    });
+  }
+
   if (phase === 'failed' && state.plugged && state.switchOn && (state.forceArc || prevPhase !== 'failed')) {
     playArc();
     state.forceArc = false;
@@ -794,6 +1143,51 @@ export function mountWorkbench(root: HTMLElement, host: BenchHost, state: BenchS
   }
 
   startSensorTimer(root, config, caps);
+
+  // 人话避坑浮层：悬停 GPIO 立即弹出
+  const tooltip = document.createElement('div');
+  tooltip.className = 'pin-tooltip';
+  tooltip.setAttribute('role', 'tooltip');
+  document.body.appendChild(tooltip);
+  let tipPin: number | null = null;
+
+  const showTip = (pinEl: Element): void => {
+    const pin = Number(pinEl.getAttribute('data-pin'));
+    if (!Number.isInteger(pin)) return;
+    if (tipPin === pin) return;
+    tipPin = pin;
+    const hint = describePin(pin, caps);
+    tooltip.innerHTML = `
+      <div class="pin-tip-head">
+        <span class="pin-tip-num">GPIO ${pin}</span>
+        <span class="pin-tip-grade grade-${hint.grade}">${hint.gradeLabel}</span>
+      </div>
+      <div class="pin-tip-tags">${hint.tags.map((tag) => `<span class="pin-tip-tag">${escapeHtml(tag)}</span>`).join('')}</div>
+      <p class="pin-tip-risk">${escapeHtml(hint.risk)}</p>`;
+    const rect = pinEl.getBoundingClientRect();
+    const below = rect.top < 170;
+    tooltip.style.left = `${Math.max(140, Math.min(window.innerWidth - 140, rect.left + rect.width / 2))}px`;
+    tooltip.style.top = below ? `${rect.bottom}px` : `${rect.top}px`;
+    tooltip.classList.toggle('is-below', below);
+    tooltip.classList.add('is-visible');
+  };
+  const hideTip = (): void => {
+    tipPin = null;
+    tooltip.classList.remove('is-visible');
+  };
+  const onTipOver = (event: PointerEvent): void => {
+    const target = event.target as Element | null;
+    const pinEl = target?.closest('.workbench .pin[data-pin]');
+    if (pinEl) showTip(pinEl);
+  };
+  const onTipOut = (event: PointerEvent): void => {
+    const target = event.target as Element | null;
+    const pinEl = target?.closest('.workbench .pin[data-pin]');
+    if (!pinEl) return;
+    const related = event.relatedTarget as Element | null;
+    if (related && pinEl.contains(related)) return;
+    hideTip();
+  };
 
   const assignWire = (signalId: string, pin: number, grade: string): void => {
     const powered = state.plugged && state.switchOn;
@@ -860,11 +1254,7 @@ export function mountWorkbench(root: HTMLElement, host: BenchHost, state: BenchS
     if (action === 'reroute') {
       if (!state.plugged || !state.switchOn) {
         logLine(state, 'info', '一键避坑重连：仍处于断电状态，重连后请插入 USB-C 并拨下电源开关自检');
-      } else {
-        logLine(state, 'cmd', '> 一键避坑重连：按 CSP 求解结果依次重新落针 ...');
-        logLine(state, 'ok', '重连完成 · 残余冲突 0 · 512 声上升音阶落针');
       }
-      playReroute();
       host.applyReroute();
       return;
     }
@@ -882,10 +1272,6 @@ export function mountWorkbench(root: HTMLElement, host: BenchHost, state: BenchS
     if (action === 'mute') {
       setMuted(!isMuted());
       host.refresh();
-      return;
-    }
-    if (action === 'open-code') {
-      host.openCodeDrawer();
     }
   };
 
@@ -899,12 +1285,16 @@ export function mountWorkbench(root: HTMLElement, host: BenchHost, state: BenchS
       handleAction(actionEl.getAttribute('data-bench-action') ?? '');
       return;
     }
-    const pinEl = target.closest<Element>('[data-pin]');
-    if (pinEl && state.selectedWire) {
+    const pinEl = target.closest<Element>('.pin[data-pin]');
+    if (pinEl && root.contains(pinEl)) {
       const pin = Number(pinEl.getAttribute('data-pin'));
-      const grade = pinEl.getAttribute('data-grade') ?? 'amber';
-      if (Number.isInteger(pin)) {
+      if (!Number.isInteger(pin)) return;
+      if (state.selectedWire) {
+        const grade = pinEl.getAttribute('data-grade') ?? 'amber';
         assignWire(state.selectedWire, pin, grade);
+      } else {
+        hideTip();
+        host.pinClicked(pin);
       }
     }
   };
@@ -949,7 +1339,7 @@ export function mountWorkbench(root: HTMLElement, host: BenchHost, state: BenchS
       ghost.style.left = `${moveEvent.clientX}px`;
       ghost.style.top = `${moveEvent.clientY}px`;
       const under = document.elementFromPoint(moveEvent.clientX, moveEvent.clientY);
-      const pinEl = under?.closest('[data-pin]') ?? null;
+      const pinEl = under?.closest('.pin[data-pin]') ?? null;
       if (pinEl !== hovered) {
         hovered?.classList.remove('is-hover');
         pinEl?.classList.add('is-hover');
@@ -969,13 +1359,12 @@ export function mountWorkbench(root: HTMLElement, host: BenchHost, state: BenchS
     const onUp = (upEvent: PointerEvent): void => {
       cleanup();
       if (!moved) {
-        // 单击点选：保持选中态，提示用户再点排针
         logLine(state, 'info', `已抓起杜邦线 ${signalId}，点击排针完成插针（绿/琥珀/红分级已亮起）`);
         host.refresh();
         return;
       }
       const under = document.elementFromPoint(upEvent.clientX, upEvent.clientY);
-      const pinEl = under?.closest('[data-pin]');
+      const pinEl = under?.closest('.pin[data-pin]');
       if (pinEl) {
         const pin = Number(pinEl.getAttribute('data-pin'));
         const grade = pinEl.getAttribute('data-grade') ?? 'amber';
@@ -1002,9 +1391,14 @@ export function mountWorkbench(root: HTMLElement, host: BenchHost, state: BenchS
 
   root.addEventListener('click', onClick);
   root.addEventListener('pointerdown', onPointerDown);
+  root.addEventListener('pointerover', onTipOver);
+  root.addEventListener('pointerout', onTipOut);
   activeCleanup = () => {
     root.removeEventListener('click', onClick);
     root.removeEventListener('pointerdown', onPointerDown);
+    root.removeEventListener('pointerover', onTipOver);
+    root.removeEventListener('pointerout', onTipOut);
+    tooltip.remove();
     dragAbort?.();
   };
 }
