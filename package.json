@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:single": "node scripts/build_single.mjs",
+    "verify:single": "npm run build:single && node scripts/verify_single.mjs",
     "preview": "vite preview",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
