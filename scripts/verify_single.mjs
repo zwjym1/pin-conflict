@@ -55,11 +55,19 @@ try {
   const sensorCount = await page.locator('[data-sensor]').count();
   check('实验台 ADC 传感器读数行', sensorCount > 0, `count=${sensorCount}`);
 
+  // 切到预设 1（当前默认首屏是 AI 代码体检预览，需先选择预设才有接线求解结果）
+  await page.locator('#scene-select').selectOption('preset_1');
+
   // 诊断与拆弹
   await page.locator('.focus-tab[data-tab="diag"]').click();
   check('预设 1 冲突卡 5 条', (await page.locator('.conflict-card').count()) === 5);
-  const bannerClass = (await page.locator('.status-banner').getAttribute('class')) ?? '';
-  check('状态横幅绿色 is-ok', bannerClass.includes('is-ok'), bannerClass);
+  const statusBanner = page.locator('.status-banner');
+  await statusBanner.waitFor({ state: 'visible' });
+  const riskText = (await statusBanner.locator('.risk-count').innerText()).trim();
+  const residualText = (await statusBanner.locator('.verified-count').innerText()).trim();
+  check('状态横幅区分当前风险与候选残余', riskText.includes('项风险') && residualText.includes('项残余'), `${riskText} / ${residualText}`);
+  const constraintText = (await statusBanner.locator('[data-constraint-note]').innerText()).trim();
+  check('状态横幅露出组合约束解释', constraintText.includes('组合约束') || constraintText.includes('异频 PWM'), constraintText);
   await page.locator('details[data-fold="source"] summary').click();
   check('三套预设按钮', (await page.locator('.preset-btn').count()) === 3);
   await page.locator('.preset-btn[data-preset-id="preset_2"]').click();
@@ -70,6 +78,7 @@ try {
   await page.locator('.focus-tab[data-tab="export"]').click();
   const code = await page.locator('.focus-panel pre.code-block').innerText();
   check('pins.h 含 #pragma once', code.includes('#pragma once'));
+  check('导出按钮语义明确', (await page.locator('.focus-panel [data-action="copy-fixed-code"]').first().innerText()).includes('复制完整候选源码'));
 
   // 代码体检
   await page.locator('.focus-tab[data-tab="code"]').click();
@@ -77,17 +86,19 @@ try {
   await page.waitForTimeout(300);
   check('AI 代码体检扫描出诊断', (await page.locator('.code-diag').count()) >= 3);
   check('代码映射 6 条信号', (await page.locator('.code-map-row').count()) === 6);
+  check('闭环最后一步物理待办可见', await page.locator('[data-closure-step]').isVisible());
+  check('被复制的约束清单按钮语义明确', (await page.locator('.focus-panel [data-action="copy-ai-prompt"]').first().innerText()).includes('复制发给 AI 的硬件约束清单'));
 
   // 实验台交互
   await page.locator('[data-bench-action="power-switch"] .rocker-top').click();
   await page.locator('[data-bench-action="usb-plug"] .usb-body').click();
   await page.waitForTimeout(250);
   const phase = (await page.locator('.bench-phase-badge').innerText()).trim();
-  check('插 USB + 拨电源后进入自检失败', phase.includes('失败'), phase);
+  check('插 USB + 拨电源后进入模拟自检', phase.includes('模拟自检'), phase);
 
   await page.locator('[data-bench-action="flash"]').click();
   const terminalAfterFlash = await page.locator('[data-terminal]').innerText();
-  check('烧录输出 esptool 日志', terminalAfterFlash.includes('esptool.py'));
+  check('烧录输出模拟检查日志', terminalAfterFlash.includes('未连接串口，未写入固件'), terminalAfterFlash.slice(-120));
 
   // X-Ray 三层透视
   await page.locator('.topbar [data-action="xray"]').click();

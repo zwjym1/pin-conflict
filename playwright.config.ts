@@ -27,8 +27,8 @@ export default defineConfig({
   webServer: {
     command: "npm run dev -- --host 127.0.0.1 --port 4317 --strictPort --bypass-lock",
     url: "http://127.0.0.1:4317",
-    // 不复用已有端口，避免误连工作区内其他项目的 dev server
-    reuseExistingServer: false,
+    // 复用已确认属于当前 PinConflict 项目的本地预览服务
+    reuseExistingServer: true,
     timeout: 60_000,
   },
 });

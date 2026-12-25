@@ -11,13 +11,19 @@ import type {
   PinConflictPresetPayload,
   PinRerouteResult,
 } from '../types/pinConflict';
-import { isMuted, playPlug, playSwitch, setMuted, unlockAudio } from './audio';
+import {
+  isBgmEnabled, isMuted, playCopy, playPlug, playScan, playSolveComplete, playSwitch,
+  setBgmEnabled, setMuted, unlockAudio,
+} from './audio';
 import {
   CODE_SAMPLES,
   analyzeGeneratedCode,
+  canExportScan,
+  buildClosureChecklist,
   buildCodePatch,
   buildFixedCode,
   buildGuardrailPrompt,
+  describeCombinedConstraint,
   type CodePatchResult,
   type CodeScanResult,
 } from './codeAnalyzer';
@@ -34,14 +40,14 @@ const payload = payloadJson as unknown as PinConflictPresetPayload;
 const builtInCaps = payload.boardCapabilities;
 
 const CONFLICT_TYPE_LABELS: Record<ConflictType, string> = {
-  FLASH_PIN_FORBIDDEN: 'Flash SPI 禁区',
-  INPUT_ONLY_OUTPUT: '只读输入引脚被输出占用',
-  STRAPPING_PIN: 'Strapping 启动引脚',
-  WIFI_ADC2_CONFLICT: 'Wi-Fi 与 ADC2 冲突',
-  VOLTAGE_5V_BURN: '5V 逻辑倒灌烧板',
-  PIN_DUPLICATE: '引脚重复占用',
-  PWM_TIMER_FREQ_COLLISION: 'PWM Timer 频率冲突',
-  LDO_OVERCURRENT: '3.3V LDO 过流',
+  FLASH_PIN_FORBIDDEN: '占用 Flash 专用脚可能导致无法启动（Flash SPI 禁区）',
+  INPUT_ONLY_OUTPUT: '只读输入脚无输出驱动，接外设不会动作',
+  STRAPPING_PIN: '上电电平可能导致无法启动（Strapping 启动敏感引脚）',
+  WIFI_ADC2_CONFLICT: '开启 Wi-Fi 后可能读不到传感器（ADC2 共享模拟通道）',
+  VOLTAGE_5V_BURN: '5V 逻辑可能倒灌烧板（需分压 / 电平转换）',
+  PIN_DUPLICATE: '引脚重复占用，可能相互干扰',
+  PWM_TIMER_FREQ_COLLISION: '异频 PWM 抢占定时器，输出可能异常（PWM Timer 频率冲突）',
+  LDO_OVERCURRENT: '3.3V 稳压器过流，可能复位或热保护',
 };
 
 const SEVERITY_LABELS: Record<PinConflictItem['severity'], string> = {
@@ -80,14 +86,15 @@ interface AppState {
 const DEFAULT_BOM_TEXT =
   'Wi-Fi 智能喂食器：SG90 舵机 GPIO34，OLED 显示，HC-SR04 超声波 GPIO18 GPIO19，土壤传感器 GPIO27，风扇 PWM GPIO16，蜂鸣器 GPIO17';
 
-const initialConfig = payload.presets[0];
+const initialScan = analyzeGeneratedCode(CODE_SAMPLES[0].code, builtInCaps);
+const initialConfig = initialScan.config;
 const state: AppState = {
   activeConfig: initialConfig,
   baseConfig: initialConfig,
   caps: builtInCaps,
-  result: reroutePins(initialConfig, builtInCaps),
-  sourceLabel: `预设 · ${initialConfig.name}`,
-  activePresetId: initialConfig.presetId,
+  result: initialScan.reroute,
+  sourceLabel: 'Arduino 示例 · 接线预览',
+  activePresetId: null,
   isCustom: false,
   bomText: DEFAULT_BOM_TEXT,
   bomNotes: [],
@@ -139,7 +146,11 @@ function effectiveConfig(): HardwareProjectConfig {
 
 function exportable(): boolean {
   const r = state.result;
-  return !!(state.activeConfig.signals.length && r.solved && !r.unsat && !r.postConflicts.length && r.pinsHeader);
+  if (!state.activeConfig.signals.length || !r.solved || r.unsat || r.postConflicts.length || !r.pinsHeader) return false;
+  const scan = state.codeScan;
+  if (!scan) return state.baseConfig !== initialConfig;
+  return state.codeText === scan.source && scan.reroute === r && scan.wifiEnabled === state.activeConfig.wifiEnabled
+    && canExportScan(scan) && !!state.codePatch && !state.codePatch.empty;
 }
 
 function recompute(): void {
@@ -148,7 +159,7 @@ function recompute(): void {
   const scan = state.codeScan;
   if (scan && scan.config === state.baseConfig) {
     scan.reroute = state.result;
-    state.codePatch = exportable() ? buildCodePatch(scan.source, scan) : null;
+    state.codePatch = canExportScan(scan) ? buildCodePatch(scan.source, scan) : null;
   } else {
     state.codeScan = null;
     state.codePatch = null;
@@ -187,10 +198,8 @@ function showToast(text: string): void {
 }
 
 // ---------------------------------------------------------------------------
-// 首次使用引导：3 步聚光灯引导条（localStorage 记忆，? 教程 可重看）
+// 按需打开教程，首屏不遮挡代码和工作台
 // ---------------------------------------------------------------------------
-
-const TOUR_STORAGE_KEY = 'pinconflict.onboarding.v1';
 
 interface TourStep {
   title: string;
@@ -200,41 +209,24 @@ interface TourStep {
 
 const TOUR_STEPS: TourStep[] = [
   {
-    title: '上电看烧板',
-    desc: '点击 USB-C 插上电源，再拨下 POWER 开关：冲突接线会立刻触发电弧、冒烟与 POST 自检失败。',
-    target: '[data-bench-action="power-switch"]',
+    title: '扫描一段 AI 代码',
+    desc: '直接用示例，或粘贴 Arduino / MicroPython 代码。扫描在本地完成，不需要先上电。',
+    target: '[data-action="scan-code"]',
   },
   {
-    title: '点一键避坑重连',
-    desc: '点击顶栏「一键避坑重连」，内核按 CSP 合法解错峰拔起并重新落针，冲突清零、绿灯平稳。',
-    target: '.topbar [data-action="reroute"]',
+    title: '对比当前接线与建议方案',
+    desc: '同时分配 GPIO 和 PWM 定时器，复检候选方案。模拟换线只更新工作台，不会改变实物。',
+    target: '#comparison',
   },
   {
-    title: '体验 X-Ray 与复制修复代码',
-    desc: '打开顶栏「X-Ray 透视」查看内部 Flash、ADC2 总线与热成像；再到右侧「AI 代码体检」复制修复代码与 AI 护栏 Prompt。',
-    target: '.topbar [data-action="xray"]',
+    title: '复制候选源码或硬件约束清单',
+    desc: '「复制完整候选源码」得到整份改写代码，「复制发给 AI 的硬件约束清单」得到提示词；两者都只改写/约束可定位的 GPIO，仍需人工核对实物。',
+    target: '.export-row',
   },
 ];
 
 let tourStep: number | null = null;
 let tourRoot: HTMLDivElement | null = null;
-let tourTimer: number | null = null;
-
-function hasSeenTour(): boolean {
-  try {
-    return window.localStorage.getItem(TOUR_STORAGE_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
-function markTourSeen(): void {
-  try {
-    window.localStorage.setItem(TOUR_STORAGE_KEY, '1');
-  } catch {
-    // 忽略隐私模式等存储限制
-  }
-}
 
 function positionTourSpotlight(): void {
   if (!tourRoot || tourStep === null) return;
@@ -261,10 +253,8 @@ function positionTourSpotlight(): void {
 
 function closeTour(): void {
   tourStep = null;
-  if (tourTimer !== null) {
-    window.clearInterval(tourTimer);
-    tourTimer = null;
-  }
+  window.removeEventListener('resize', positionTourSpotlight);
+  document.removeEventListener('scroll', positionTourSpotlight, true);
   document.body.classList.remove('has-tour');
   tourRoot?.remove();
   tourRoot = null;
@@ -286,7 +276,6 @@ function renderTour(): void {
       if (!btn) return;
       const tourAction = btn.dataset.tourAction;
       if (tourAction === 'skip' || tourAction === 'finish') {
-        markTourSeen();
         closeTour();
         if (tourAction === 'finish') showToast('引导完成，可随时点右上角「? 教程」重看');
         return;
@@ -328,13 +317,14 @@ function renderTour(): void {
       }">${tourStep === TOUR_STEPS.length - 1 ? '完成' : '下一步'}</button>
     </div>`;
   document.body.classList.add('has-tour');
+  document.querySelector(step.target)?.scrollIntoView({ block: 'nearest' });
   positionTourSpotlight();
-  if (tourTimer === null) {
-    tourTimer = window.setInterval(positionTourSpotlight, 120);
-  }
 }
 
 function openTour(): void {
+  if (state.activeTab !== 'code') switchTab('code');
+  window.addEventListener('resize', positionTourSpotlight);
+  document.addEventListener('scroll', positionTourSpotlight, true);
   tourStep = 0;
   renderTour();
 }
@@ -380,6 +370,7 @@ async function copyToClipboard(text: string): Promise<boolean> {
 }
 
 function flashCopyButton(button: HTMLButtonElement, ok: boolean): void {
+  playCopy(ok);
   const original = button.dataset.label ?? button.textContent ?? '复制';
   button.dataset.label = original;
   button.textContent = ok ? '已复制' : '复制失败';
@@ -399,7 +390,7 @@ function flashCopyButton(button: HTMLButtonElement, ok: boolean): void {
 function renderTopbar(): string {
   const muted = isMuted();
   const canUndo = state.history.length > 0;
-  const hasSolution = !state.result.unsat && state.result.reroutedConfig.signals.length > 0;
+  const hasSolution = exportable();
   const customBadge = state.isCustom
     ? '<span class="badge badge-warn custom-config-badge">自定义配置</span>'
     : '';
@@ -438,13 +429,15 @@ function renderTopbar(): string {
           canUndo ? '' : ' disabled'
         }>撤销</button>
         <button class="btn tb-btn" type="button" data-action="reset" title="回到当前数据源的原始接线">重置</button>
-        <button class="btn tb-btn tb-btn-accent" type="button" data-action="reroute" title="按 CSP 合法解一键重连所有杜邦线"${
+        <button class="btn tb-btn" type="button" data-action="reroute" title="只在工作台模拟换到建议引脚"${
           hasSolution ? '' : ' disabled'
-        }>一键避坑重连</button>
+        }>模拟换线</button>
         <button class="btn tb-btn tb-toggle${benchState.xray ? ' is-on' : ''}" type="button" data-action="xray"
           aria-pressed="${benchState.xray ? 'true' : 'false'}">X-Ray 透视</button>
-        <button class="btn tb-btn tb-toggle${muted ? ' is-on' : ''}" type="button" data-action="mute"
-          aria-pressed="${muted ? 'true' : 'false'}">${muted ? '静音' : '音效'}</button>
+        <button class="btn tb-btn tb-toggle${muted ? '' : ' is-on'}" type="button" data-action="mute"
+          aria-pressed="${!muted}">音效${muted ? ' 关' : ' 开'}</button>
+        <button class="btn tb-btn tb-toggle${isBgmEnabled() ? ' is-on' : ''}" type="button" data-action="bgm"
+          aria-pressed="${isBgmEnabled()}" title="轻柔氛围背景音乐">BGM ${isBgmEnabled() ? '开' : '关'}</button>
         <button class="btn tb-btn tb-help" type="button" data-action="tutorial" title="使用引导">? 教程</button>
       </div>
     </header>`;
@@ -488,8 +481,8 @@ function codeExportIssue(): string {
   if (!scan || !scan.signals.length) return '请先扫描包含 GPIO 调用的源码。';
   if (state.codeText !== scan.source) return '源码已修改，请重新扫描后再复制或导出补丁。';
   if (!state.result.solved || state.result.unsat || state.result.postConflicts.length) return '当前接线没有通过校验的解，请先处理冲突。';
-  if (scan.reroute.reroutedConfig.signals.some(signal => state.result.reroutedConfig.signals.find(current => current.signalId === signal.signalId)?.assignedPin !== signal.assignedPin)) return '接线已变化，请重新扫描源码后再复制。';
-  if (!state.codePatch || state.codePatch.empty) return '无法确认全部引脚，请将动态参数改为明确的 GPIO 编号或常量后重新扫描。';
+  if (scan.wifiEnabled !== state.activeConfig.wifiEnabled) return '模拟 Wi-Fi 设置与源码不一致，请恢复设置或重新扫描。';
+  if (!exportable()) return '引脚未完全解析或无法可靠改写，请核对动态参数、重复占用与 GPIO 编号后重新扫描。';
   return '';
 }
 
@@ -525,21 +518,61 @@ function renderCodeView(scan: CodeScanResult): string {
     </div>`;
 }
 
+function renderOutputs(): string {
+  const available = exportable();
+  const codeReady = available && !!state.codeScan;
+  const promptReady = available && (state.activeTab === 'export' || codeReady);
+  return `<div class="export-row">
+    <div class="export-item is-primary">
+      <button class="btn" type="button" data-action="copy-fixed-code"${codeReady ? '' : ' disabled'}>复制完整候选源码</button>
+      <span class="export-hint">整份源码原地改写可定位 GPIO，非几行片段；PWM Timer、电平与供电需手动处理。仍需人工核对实物。</span>
+    </div>
+    <div class="export-item">
+      <button class="btn" type="button" data-action="copy-ai-prompt"${promptReady ? '' : ' disabled'}>复制发给 AI 的硬件约束清单</button>
+      <span class="export-hint">Markdown 约束清单，可粘贴回 AI 对话锁定引脚；它是提示词，不能强制执行。仍需人工核对实物。</span>
+    </div>
+    <div class="export-item">
+      <button class="btn" type="button" data-action="export-patch"${codeReady ? '' : ' disabled'}>导出 Patch</button>
+      <span class="export-hint">统一 diff + pins.h，仅改写可定位 GPIO；仍需人工核对实物。</span>
+    </div>
+  </div>`;
+}
+
+function renderClosureStep(scan: CodeScanResult): string {
+  const items = buildClosureChecklist(scan);
+  return `
+    <section class="closure-step" data-closure-step>
+      <div class="closure-head">
+        <span class="closure-kicker">闭环最后一步 · 04</span>
+        <strong>物理待办：复制源码不等于可直接烧录</strong>
+      </div>
+      <p class="closure-lede">求解器已完成规则检查与可定位 GPIO 改写；PWM Timer 驱动、电平转换、供电与共地仍需按实物核对。</p>
+      <ul class="closure-list">
+        ${items
+          .map(
+            (item) => `
+              <li class="closure-item is-${item.handled}">
+                <div class="closure-item-head">
+                  <span class="closure-title">${escapeHtml(item.title)}</span>
+                  <span class="closure-badge">${item.handledLabel}</span>
+                </div>
+                <div class="closure-detail">${escapeHtml(item.detail)}</div>
+              </li>`,
+          )
+          .join('')}
+      </ul>
+    </section>`;
+}
+
 function renderCodeResult(): string {
   const scan = state.codeScan;
-  if (!scan) {
-    return '<div class="code-empty">粘贴任意 AI 生成的 Arduino C++ 或 MicroPython 代码，或直接把 .ino / .cpp / .py 文件拖到这里，松手即解析。</div>';
+  if (!scan || state.codeText !== scan.source) {
+    return `${renderOutputs()}<div class="model-note">扫描后可复制完整候选源码和发给 AI 的硬件约束清单。只改写可定位的 GPIO，PWM Timer、电平转换、供电与共地需手动核对；复制后仍需人工核对实物。</div>`;
   }
   const issue = codeExportIssue();
-  if (state.codeText !== scan.source) return `<div class="code-empty" role="status">${issue}</div>`;
   const patch = state.codePatch;
   const notes = scan.notes.map((note) => `<span class="code-note-pill">${escapeHtml(note)}</span>`).join('');
   const reroutedSignals = scan.reroute.unsat ? [] : scan.reroute.reroutedConfig.signals;
-  const changedLines = new Set<number>();
-  for (const mapping of scan.signals) {
-    const next = reroutedSignals.find((signal) => signal.signalId === mapping.signalId);
-    if (next && next.assignedPin !== mapping.assignedPin) changedLines.add(mapping.line);
-  }
 
   const mapRows =
     scan.signals.length > 0
@@ -564,9 +597,9 @@ function renderCodeResult(): string {
           .join('')
       : '<div class="code-empty">未提取到任何 GPIO 语句。</div>';
 
-  const patchBlock = patch
+  const patchBlock = patch && !issue
     ? `<details class="fold" data-fold="patch"${state.foldPatch ? ' open' : ''}>
-        <summary>代码 Patch 预览（<span class="diff-del-legend">红 - 原危险引脚</span> / <span class="diff-add-legend">绿 + 安全引脚</span>）</summary>
+        <summary>代码 Patch 预览（<span class="diff-del-legend">红 - 原引脚</span> / <span class="diff-add-legend">绿 + 建议引脚</span>）</summary>
         <div class="code-patch-meta">${
           patch.changedLines > 0 ? `改写 ${patch.changedLines} 行` : '无需改写业务代码'
         } · 含 pins 映射</div>
@@ -576,38 +609,25 @@ function renderCodeResult(): string {
       </details>`
     : '';
 
-  const changedCount = scan.signals.filter((signal) => changedLines.has(signal.line)).length;
-  const hasAnySignal = scan.config.signals.length > 0;
-
   return `
-    <div class="code-summary">
-      <div class="code-notes">${notes}</div>
-      <div class="code-stats">
-        <span class="code-stat"><strong>${scan.signals.length}</strong> 条信号</span>
-        <span class="code-stat"><strong>${scan.conflicts.length}</strong> 项冲突</span>
-        <span class="code-stat"><strong>${changedCount}</strong> 处改线</span>
-        <span class="code-stat"><strong>${scan.reroute.unsat ? '无解' : scan.reroute.postConflicts.length}</strong> 条残余</span>
-      </div>
-    </div>
     ${issue ? `<div class="code-empty" role="status">${issue}</div>` : ''}
-    <div class="export-row">
-      <button class="btn btn-primary" type="button" data-action="copy-fixed-code"${
-        issue ? ' disabled' : ''
-      }>一键复制修复后完整代码</button>
-      <button class="btn" type="button" data-action="copy-ai-prompt"${
-        hasAnySignal || scan.reroute.unsat ? '' : ' disabled'
-      }>复制给 AI 的硬件护栏 Prompt</button>
-      <button class="btn" type="button" data-action="export-patch"${
-        patch && !patch.empty ? '' : ' disabled'
-      }>导出代码 Patch</button>
+    ${renderOutputs()}
+    <div class="code-summary">
+      <strong>源码 ${scan.conflicts.length} 项冲突 · 识别 ${scan.signals.length} 条信号${patch && !issue ? ` · 可改写 ${patch.changedLines} 行` : ''}</strong>
+      <span><b>已识别</b>${scan.signals.length ? '源码中的 GPIO 调用与编号' : '无明确的 GPIO 编号'}</span>
+      <span><b>模型假设</b>3.3 V 逻辑、供电轨和峰值电流</span>
+      <span><b>待确认</b>实际电平、负载、接线及 PWM 定时器配置</span>
+      <span>只自动改写可定位 GPIO。发给 AI 的硬件约束清单是提示词，不能强制执行。</span>
     </div>
-    <div class="code-section-title">逐行定位：代码第几行 → 板子哪个引脚（悬停同步脉冲，点击定位代码）</div>
-    <ul class="code-diag-list">${renderCodeDiagItems(scan)}</ul>
-    <div class="code-section-title">代码行（点击或悬停联动开发板）</div>
-    ${renderCodeView(scan)}
-    <div class="code-section-title">提取语句与引脚映射</div>
+    ${renderClosureStep(scan)}
+    <div class="code-section-title">改前 → 建议 GPIO · 悬停定位引脚</div>
     <div class="code-map-list">${mapRows}</div>
-    ${patchBlock}`;
+    ${patchBlock}
+    <div class="code-section-title">冲突原因 · 点击定位源码</div>
+    <ul class="code-diag-list">${renderCodeDiagItems(scan)}</ul>
+    <div class="code-section-title">原始代码</div>
+    ${renderCodeView(scan)}
+    <div class="code-notes">${notes}</div>`;
 }
 
 function renderCodeTab(): string {
@@ -615,8 +635,8 @@ function renderCodeTab(): string {
     <div class="tab-pane" data-pane="code">
       <div class="code-drop" data-code-drop>
         <div class="code-drop-head">
-          <span>AI 生成代码输入 · .ino / .cpp / .py 直接拖入松手即解析</span>
-          <span class="code-file-name">${escapeHtml(state.codeFileName ?? '粘贴或拖入文件')}</span>
+          <label for="code-bench-input">粘贴 AI 代码或拖入文件</label>
+          <span class="code-file-name">${escapeHtml(state.codeFileName ?? (state.codeText === CODE_SAMPLES[0].code ? 'Arduino 示例' : '本地分析'))}</span>
         </div>
         <textarea id="code-bench-input" class="code-input" spellcheck="false"
           placeholder="在这里粘贴 AI 生成的 Arduino C++ 或 MicroPython 代码，例如 #define SERVO_PIN 34 / analogRead(27) / ledcSetup(0, 2000, 8) / Wire.begin(21, 22) / WiFi.begin(...)">${escapeHtml(
@@ -625,10 +645,10 @@ function renderCodeTab(): string {
         <div class="code-drop-mask"><span>松手即解析 · 直接映射到实验台</span></div>
       </div>
       <div class="code-actions">
-        <button class="btn btn-primary" type="button" data-action="scan-code">扫描并映射到实验台</button>
-        <button class="btn" type="button" data-action="sample-arduino">加载 Arduino 示例</button>
-        <button class="btn" type="button" data-action="sample-micropython">加载 MicroPython 示例</button>
-        <label class="btn file-btn">选择本地文件
+        <button class="btn btn-primary" type="button" data-action="scan-code">扫描代码，查看改前 / 改后 <span aria-hidden="true">→</span></button>
+        <button class="btn" type="button" data-action="sample-arduino">Arduino 示例</button>
+        <button class="btn" type="button" data-action="sample-micropython">MicroPython 示例</button>
+        <label class="btn file-btn">打开文件
           <input id="code-file-input" class="file-input-hidden" type="file" accept=".ino,.cpp,.cc,.c,.h,.hpp,.py,.txt" />
         </label>
       </div>
@@ -659,33 +679,26 @@ function renderConflictCard(item: PinConflictItem): string {
 
 function renderStatusBanner(): string {
   const result = state.result;
-  const residual = result.postConflicts.length;
-  const unsat = result.unsat;
-  const isEmptyInput = state.activeConfig.signals.length === 0;
-  const isClean = !unsat && !isEmptyInput && result.solved && residual === 0;
-  const bannerClass = unsat ? 'is-bad' : isEmptyInput ? 'is-empty' : isClean ? 'is-ok' : 'is-bad';
-  const title = unsat
-    ? '无可行解 · 约束不可满足'
-    : isEmptyInput
-      ? '未识别到外设信号'
-      : isClean
-        ? '无冲突 · 已求解'
-        : '仍有残余冲突';
-  const sub = unsat
-    ? unsat.message
-    : isEmptyInput
-      ? '请检查自然语言清单中的外设名称与 GPIO 引脚'
-      : `残余冲突 ${residual} 条 · solved=${String(result.solved)} · 求解 ${result.solveMs.toFixed(3)} ms`;
-  const badgeClass = unsat ? 'badge-danger' : isEmptyInput ? 'badge-neutral' : isClean ? 'badge-ok' : 'badge-danger';
-  const badgeText = unsat ? '无可行解' : isEmptyInput ? '待补充' : isClean ? '绿色状态' : '需处理';
-  return `
-    <div class="status-banner ${bannerClass}">
-      <div>
-        <div class="status-title">${title}</div>
-        <div class="status-sub">${escapeHtml(sub)}</div>
-      </div>
-      <span class="badge ${badgeClass}">${badgeText}</span>
-    </div>`;
+  const scan = state.codeScan;
+  const stale = scan && state.codeText !== scan.source;
+  const preview = state.baseConfig === initialConfig;
+  const empty = !state.activeConfig.signals.length;
+  if (stale || preview || empty) {
+    const title = stale ? '源码已修改 · 板上仍为上次结果' : preview ? '扫描源码 → 全局求解 → 复制完整候选源码或硬件约束清单' : '未识别到外设信号 · 请补充明确的 GPIO';
+    return `<div class="scan-guide">${title}</div>`;
+  }
+  const current = result.preConflicts.length;
+  const ready = exportable();
+  const residual = result.unsat ? '无解' : `${result.postConflicts.length} 项残余`;
+  const note = result.unsat ? result.unsat.message : !ready ? '仅部分可评估 · 暂停导出' : '模型复检 · 未修改实物';
+  const constraint = describeCombinedConstraint(result, state.caps);
+  return `<div class="status-banner">
+    <div class="risk-column"><span>当前接线 · 模拟</span><strong class="${current ? 'risk-count' : ''}">${current} 项风险</strong></div>
+    <div class="risk-column"><span>建议方案</span><strong class="${ready ? 'verified-count' : 'risk-count'}">${residual}</strong></div>
+    <button class="risk-column todo-link" type="button" data-action="checklist"><span>物理待办 ↗</span><strong>上电前核对</strong></button>
+    <div class="status-sub">${escapeHtml(note)}${scan ? ' · 实际电平与供电未知' : ' · 按清单参数评估'}</div>
+    ${constraint ? `<div class="constraint-note" data-constraint-note>${escapeHtml(constraint)}</div>` : ''}
+  </div>`;
 }
 
 function renderUnsatBox(): string {
@@ -834,8 +847,9 @@ function renderCspFold(): string {
   const result = state.result;
   return `
     <details class="fold" data-fold="csp"${state.foldCsp ? ' open' : ''}>
-      <summary>CSP 节点 / 回溯统计明细</summary>
+      <summary>求解过程明细（组合约束搜索 / 回溯统计）</summary>
       <div class="fold-body">
+        <div class="meta-line">求解器会同时检查「每个引脚只能接一个外设」「不同频率的 PWM 必须占用不同定时器」「开启 Wi-Fi 时模拟传感器只能用 ADC1」等组合约束；下面统计它为此搜索了多少种可能，而不是只查固定表。技术详情：CSP（约束满足求解）访问节点 / 回溯 / 裁剪。</div>
         <div class="stat-grid">
           <div class="stat"><span class="stat-label">重路由前冲突</span><span class="stat-value">${result.preConflicts.length}</span></div>
           <div class="stat"><span class="stat-label">重路由后残余冲突</span><span class="stat-value">${result.postConflicts.length}</span></div>
@@ -844,7 +858,7 @@ function renderCspFold(): string {
           <div class="stat"><span class="stat-label">求解耗时</span><span class="stat-value">${result.solveMs.toFixed(3)} ms</span></div>
           <div class="stat"><span class="stat-label">求解状态</span><span class="stat-value">${result.solved ? 'SAT' : 'UNSAT'}</span></div>
         </div>
-        <div class="meta-line">约束模型：全引脚 all-different + 异频 PWM LEDC Timer 隔离（Timer 0..3）+ 3.3V LDO 电流迁移阈值 ${EXT_POWER_MIGRATION_MA} mA。</div>
+        <div class="meta-line">约束说明：每个 GPIO 只能接一路外设；不同频率的 PWM 必须用不同定时器，否则输出会互相覆盖；3.3V 供电轨超限时大电流外设应改外部供电。技术详情：全引脚 all-different + 异频 PWM LEDC Timer 隔离（Timer 0..3）+ 3.3V LDO 电流迁移阈值 ${EXT_POWER_MIGRATION_MA} mA。</div>
         ${
           result.musConstraintIds.length > 0
             ? `<div class="meta-line">最小不可满足约束集（${result.musConstraintIds.length} 条）：<span class="mono">${escapeHtml(
@@ -866,7 +880,6 @@ function renderDiagTab(): string {
 
   return `
     <div class="tab-pane" data-pane="diag">
-      ${renderStatusBanner()}
       ${renderUnsatBox()}
       <div class="diag-summary">
         <span class="diag-chip">冲突 <strong>${conflicts.length}</strong> 条</span>
@@ -892,45 +905,55 @@ function renderExportChecklist(): string {
   const signals = result.unsat ? [] : result.reroutedConfig.signals;
   const extSignals = signals.filter((signal) => signal.powerRail === 'EXT_5V');
   const pwmTimers = result.pwmTimers;
-  const items: Array<{ title: string; body: string; tone: 'ok' | 'warn' | 'info' }> = [];
+  const items: Array<{ title: string; body: string; tone: 'ok' | 'warn' | 'info'; handled: 'solver' | 'manual' }> = [];
 
+  items.push({
+    title: 'GPIO 冲突求解与候选引脚',
+    tone: 'ok',
+    handled: 'solver',
+    body: `已按 8 类规则检查并求出候选方案，残余冲突 ${result.postConflicts.length} 项。这只是规则模拟，不是实物测量。`,
+  });
   if (extSignals.length > 0) {
     items.push({
       title: '外接供电 + 共地 GND',
       tone: result.migratedTo5V.length > 0 ? 'warn' : 'info',
+      handled: 'manual',
       body: extSignals
         .map((signal) => `${signal.macroName}（GPIO ${signal.assignedPin}）→ EXT_5V`)
-        .join('；'),
+        .join('；') + '；先确认外设额定电压，再接独立电源并与开发板共地。',
     });
   } else {
-    items.push({ title: '供电轨', tone: 'ok', body: '全部外设由板载 3.3V LDO 供电，无需外接 5V 模块。' });
+    items.push({ title: '核对供电轨', tone: 'warn', handled: 'manual', body: '模型未建议迁移供电。核对额定电压、外设峰值电流与板载稳压器余量。' });
   }
   if (result.voltageDividerFixes.length > 0) {
     items.push({
-      title: '5V 逻辑分压',
+      title: '5V 逻辑分压 / 电平转换',
       tone: 'warn',
+      handled: 'manual',
       body: result.voltageDividerFixes
         .map((fix) => `${fix.macroName}：${fix.fromV}V → ${fix.toV}V（${fix.suggestion}）`)
         .join('；'),
     });
   } else {
-    items.push({ title: '逻辑电平', tone: 'ok', body: '没有超过 3.3V 的逻辑信号，无需电阻分压。' });
+    items.push({ title: '核对逻辑电平', tone: 'warn', handled: 'manual', body: `模型未发现超压。逐路确认外设输出不超过 ${state.caps.logicMaxV} V，必要时加电平转换。` });
   }
   if (pwmTimers.length > 0) {
     items.push({
-      title: 'PWM / LEDC Timer',
+      title: '手动配置 PWM / LEDC Timer · 未改写驱动代码',
       tone: 'info',
+      handled: 'manual',
       body: pwmTimers
         .map((timer) => `${timer.macroName} → Timer ${timer.pwmTimer} @ ${timer.pwmFreqHz} Hz`)
-        .join('；'),
+        .join('；') + '；求解器只分配 Timer 编号，驱动代码需手动配置。',
     });
   } else {
-    items.push({ title: 'PWM / LEDC Timer', tone: 'ok', body: '当前无 PWM 输出信号。' });
+    items.push({ title: 'PWM / LEDC Timer', tone: 'ok', handled: 'manual', body: '当前无 PWM 输出信号。' });
   }
   items.push({
     title: '上电前自检',
     tone: 'info',
-    body: '插 USB-C → 拨下 POWER 开关 → 观察终端 POST；绿灯平稳后再执行 FLASH 烧录。',
+    handled: 'manual',
+    body: '断电后按候选 GPIO 调整接线，检查共地、极性和短路。工作台仅作规则模拟，代码未经实物烧录验证。',
   });
 
   return `
@@ -939,7 +962,10 @@ function renderExportChecklist(): string {
         .map(
           (item) => `
             <div class="check-item tone-${item.tone}">
-              <div class="check-title">${escapeHtml(item.title)}</div>
+              <div class="check-title">
+                <span>${escapeHtml(item.title)}</span>
+                <span class="check-status is-${item.handled}">${item.handled === 'solver' ? '求解器已处理' : '待实物核对'}</span>
+              </div>
               <div class="check-body">${escapeHtml(item.body)}</div>
             </div>`,
         )
@@ -950,19 +976,14 @@ function renderExportChecklist(): string {
 function renderExportTab(): string {
   const result = state.result;
   const isEmptyInput = state.activeConfig.signals.length === 0;
-  const isUnsat = result.unsat !== null;
-  const canExport = result.pinsHeader.length > 0 && !isUnsat && !isEmptyInput;
-  const codeText = isEmptyInput
-    ? '/* 未识别到外设信号，未生成 pins.h */'
-    : result.pinsHeader.length > 0
-      ? result.pinsHeader
-      : '/* 求解失败，未生成 pins.h */';
-  const canPrompt = result.solved || isUnsat;
+  const canExport = exportable();
+  const codeText = canExport ? headerText() : isEmptyInput
+    ? '未识别到外设信号，未生成 pins.h'
+    : '当前方案未通过导出校验，请核对输入与诊断。';
   const caps = state.caps;
 
   return `
     <div class="tab-pane" data-pane="export">
-      ${renderStatusBanner()}
       <div class="section-label">pins.h 预览（内核确定性输出）</div>
       <div class="btn-row">
         <button class="btn btn-primary" type="button" data-action="copy"${canExport ? '' : ' disabled'}>复制 pins.h</button>
@@ -970,20 +991,11 @@ function renderExportTab(): string {
       </div>
       <pre class="code-block">${escapeHtml(codeText)}</pre>
 
-      <div class="section-label">最后半米：代码与 AI 护栏</div>
+      <div class="section-label">候选代码与发给 AI 的硬件约束清单 · 提示词不能强制执行</div>
       ${codeExportIssue() ? `<div class="code-empty" role="status">${codeExportIssue()}</div>` : ''}
-      <div class="export-grid">
-        <button class="btn" type="button" data-action="copy-fixed-code"${
-          codeExportIssue() ? ' disabled' : ''
-        }>一键复制修复后完整代码</button>
-        <button class="btn" type="button" data-action="copy-ai-prompt"${canPrompt ? '' : ' disabled'}>复制给 AI 的硬件护栏 Prompt</button>
-        <button class="btn" type="button" data-action="export-patch"${
-          codeExportIssue() ? ' disabled' : ''
-        }>导出代码 Patch</button>
-      </div>
-
-      <div class="section-label">接实物清单</div>
-      ${renderExportChecklist()}
+      ${renderOutputs()}
+      <div class="section-label" id="checklist">闭环最后一步 · 物理待办（复制代码不会完成下列操作）</div>
+      ${canExport ? renderExportChecklist() : '<p>暂未生成可用方案。请勿按未验证的接线通电。</p>'}
 
       <div class="section-label">当前能力矩阵</div>
       <div class="caps-grid">
@@ -1022,10 +1034,17 @@ function renderFocusPanel(): string {
           <span class="tab-index">03</span><span class="tab-label">导出与接实物</span>
         </button>
       </div>
+      <div id="comparison" role="status">${renderStatusBanner()}</div>
       <div class="focus-body">
         ${tab === 'code' ? renderCodeTab() : tab === 'diag' ? renderDiagTab() : renderExportTab()}
       </div>
     </aside>`;
+}
+
+function switchTab(tab: FocusTab): void {
+  state.activeTab = tab;
+  document.querySelector('.focus-panel')!.outerHTML = renderFocusPanel();
+  document.querySelector<HTMLButtonElement>(`[data-tab="${tab}"]`)?.focus({ preventScroll: true });
 }
 
 function render(): void {
@@ -1108,33 +1127,30 @@ function importCustomBom(rawText: string): void {
 }
 
 function scanCode(sourceLabel?: string): void {
+  playScan();
   const text = state.codeText;
-  if (!text.trim()) {
-    state.codeScan = null;
-    state.codePatch = null;
-    render();
-    showToast('请先粘贴代码或拖入 .ino / .cpp / .py 文件');
-    return;
-  }
   const scan = analyzeGeneratedCode(text, builtInCaps);
+  resetBenchPower();
+  state.caps = builtInCaps;
+  state.activeConfig = state.baseConfig = scan.config;
+  state.result = scan.reroute;
   state.codeScan = scan;
-  state.codePatch = null;
+  state.codePatch = canExportScan(scan) ? buildCodePatch(text, scan) : null;
   state.codeCulpritLine = null;
-  if (scan.signals.length > 0) {
-    resetBenchPower();
-    state.caps = builtInCaps;
-    state.activeConfig = scan.config;
-    state.baseConfig = scan.config;
-    recompute();
-    state.sourceLabel = sourceLabel ?? `代码体检 · ${state.codeFileName ?? 'AI 生成代码'}`;
-    state.activePresetId = null;
-    state.isCustom = false;
-    state.bomNotes = [];
-    state.bomFallback = null;
-    state.importErrors = [];
-    state.history = [];
-  }
+  state.sourceLabel = sourceLabel ?? `代码体检 · ${state.codeFileName ?? '当前源码'}`;
+  state.activePresetId = null;
+  state.isCustom = false;
+  state.bomNotes = [];
+  state.bomFallback = null;
+  state.importErrors = [];
+  state.history = [];
+  state.activeTab = 'code';
+  closeTour();
   render();
+  document.getElementById('comparison')?.classList.add('just-scanned');
+  if (exportable()) window.setTimeout(() => {
+    if (state.codeScan === scan && exportable()) playSolveComplete();
+  }, 250);
 }
 
 function handleCodeFile(file: File): void {
@@ -1280,9 +1296,13 @@ function downloadPatch(): void {
   URL.revokeObjectURL(url);
 }
 
+function headerText(): string {
+  return '// PinConflict 候选映射，非硬件实测。须核对接线、逻辑电平、供电和 PWM Timer。\n' + state.result.pinsHeader;
+}
+
 function downloadHeader(): void {
-  const text = state.result.pinsHeader;
-  if (!text) return;
+  if (!exportable()) return;
+  const text = headerText();
   const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -1322,7 +1342,7 @@ const benchHost: BenchHost = {
     render();
   },
   applyReroute: () => {
-    if (state.result.unsat || !state.result.solved) {
+    if (!exportable()) {
       appendTerminal(benchState, 'err', '一键避坑重连中止：当前约束无可行解，未改动任何接线');
       showToast('当前约束无可行解，无法重连');
       render();
@@ -1346,12 +1366,12 @@ const benchHost: BenchHost = {
     pushHistory();
     state.activeConfig = state.result.reroutedConfig;
     recompute();
-    if (items.length > 0) {
+    if (items.length > 0 && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       unlockAudio();
       benchState.rerouteAnim = { items, landed: 0, at: Number(document.timeline.currentTime) };
       appendTerminal(benchState, 'cmd', `> 一键避坑重连：按 CSP 求解结果依次重连 ${items.length} 根杜邦线 ...`);
     } else {
-      appendTerminal(benchState, 'info', '一键避坑重连：当前接线已是最优解，无需改线');
+      appendTerminal(benchState, 'info', '模拟换线：候选 GPIO 与当前分配相同，仍须核对供电与定时器');
     }
     render();
   },
@@ -1375,6 +1395,8 @@ app.addEventListener('input', (event) => {
     state.codeText = (target as HTMLTextAreaElement).value;
     if (wasScanned !== (state.codeText === state.codeScan?.source)) {
       document.getElementById('code-bench-result')!.innerHTML = renderCodeResult();
+      document.getElementById('comparison')!.innerHTML = renderStatusBanner();
+      document.querySelector<HTMLButtonElement>('[data-action="reroute"]')!.disabled = !exportable();
     }
   }
 });
@@ -1487,12 +1509,14 @@ app.addEventListener('click', (event) => {
     return;
   }
 
+  if (action === 'checklist') {
+    switchTab('export');
+    document.getElementById('checklist')?.scrollIntoView({ block: 'start' });
+    return;
+  }
   if (action === 'tab') {
     const tab = actionEl.dataset.tab as FocusTab | undefined;
-    if (tab) {
-      state.activeTab = tab;
-      render();
-    }
+    if (tab && tab !== state.activeTab) switchTab(tab);
     return;
   }
   if (action === 'undo') {
@@ -1514,10 +1538,18 @@ app.addEventListener('click', (event) => {
     applyXrayUi();
     return;
   }
-  if (action === 'mute') {
-    unlockAudio();
-    setMuted(!isMuted());
-    render();
+  if (action === 'mute' || action === 'bgm') {
+    const bgm = action === 'bgm';
+    if (bgm) setBgmEnabled(!isBgmEnabled());
+    else {
+      setMuted(!isMuted());
+      unlockAudio();
+      if (!isMuted()) playSwitch(true);
+    }
+    const on = bgm ? isBgmEnabled() : !isMuted();
+    actionEl.classList.toggle('is-on', on);
+    actionEl.setAttribute('aria-pressed', String(on));
+    actionEl.textContent = `${bgm ? 'BGM' : '音效'} ${on ? '开' : '关'}`;
     return;
   }
   if (action === 'tutorial') {
@@ -1555,9 +1587,13 @@ app.addEventListener('click', (event) => {
     document.querySelector<HTMLInputElement>('#code-file-input')?.click();
     return;
   }
+  if (['copy', 'download', 'copy-fixed-code', 'copy-ai-prompt', 'export-patch'].includes(action) && !exportable()) {
+    showToast(state.codeScan ? codeExportIssue() : '请先完成扫描或检查方案冲突。');
+    return;
+  }
   if (action === 'copy') {
     const button = actionEl as HTMLButtonElement;
-    void copyToClipboard(state.result.pinsHeader).then((ok) => flashCopyButton(button, ok));
+    void copyToClipboard(headerText()).then((ok) => flashCopyButton(button, ok));
     return;
   }
   if (action === 'download') {
@@ -1575,7 +1611,7 @@ app.addEventListener('click', (event) => {
     }
     void copyToClipboard(text).then((ok) => {
       flashCopyButton(button, ok);
-      showToast(ok ? '已复制完整代码，请按文件头说明核对接线和供电。' : '剪贴板写入失败，请检查浏览器权限。');
+      showToast(ok ? '已复制完整候选源码。仍需人工核对实物：PWM Timer、接线、供电和电平。' : '剪贴板写入失败，请检查浏览器权限。');
     });
     return;
   }
@@ -1584,7 +1620,7 @@ app.addEventListener('click', (event) => {
     const prompt = buildGuardrailPrompt(state.result, state.caps);
     void copyToClipboard(prompt).then((ok) => {
       flashCopyButton(button, ok);
-      if (ok) showToast('已复制给 AI 的硬件护栏 Prompt');
+      if (ok) showToast('已复制发给 AI 的硬件约束清单。它是提示词，仍需人工核对实物。');
     });
     return;
   }
@@ -1608,6 +1644,3 @@ window.addEventListener('keydown', (event) => {
 });
 
 render();
-if (!hasSeenTour()) {
-  openTour();
-}

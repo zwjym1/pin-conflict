@@ -1,12 +1,12 @@
 import { computeLdoPeakMa } from '../core/esp32Analyzer';
 import type {
   BoardCapabilities,
+  ConflictType,
   HardwareProjectConfig,
   PinRerouteResult,
 } from '../types/pinConflict';
 import {
   isMuted,
-  playArc,
   playPlug,
   playReroute,
   playSwitch,
@@ -36,7 +36,6 @@ export interface BenchState {
   extPower5V: boolean;
   selectedWire: string | null;
   lastPhase: PowerPhase;
-  forceArc: boolean;
   terminal: TerminalLine[];
   xray: boolean;
   rerouteAnim: { at: number; items: RerouteAnimItem[]; landed: number } | null;
@@ -61,7 +60,6 @@ export function createBenchState(): BenchState {
     extPower5V: false,
     selectedWire: null,
     lastPhase: 'off',
-    forceArc: false,
     xray: false,
     rerouteAnim: null,
     terminal: [
@@ -191,14 +189,6 @@ function computePhase(state: BenchState, result: PinRerouteResult): PowerPhase {
   return result.preConflicts.length > 0 ? 'failed' : 'ok';
 }
 
-function sensorBase(signalId: string): number {
-  let hash = 0;
-  for (let i = 0; i < signalId.length; i++) {
-    hash = (hash * 31 + signalId.charCodeAt(i)) % 997;
-  }
-  return 38 + (hash % 32);
-}
-
 function pinTagSvg(
   x: number,
   y: number,
@@ -311,14 +301,12 @@ function renderXrayLayer(
       <path d="M 540 156 L ${rfHub.x} ${rfHub.y}" class="xray-rf-trunk"/>
       ${rfBranches}
       <circle cx="${rfHub.x}" cy="${rfHub.y}" r="4.6" class="xray-rf-hub"/>
-      <text x="552" y="188" class="xray-rf-label">RF → ADC2 BUS${wifiOn ? ' · 抢占中' : ''}</text>
+      <text x="552" y="188" class="xray-rf-label">RF → ADC2 BUS${wifiOn ? ' · 共享' : ''}</text>
     </g>`;
 
-  // ③ AMS1117 动态热成像光斑（安全 / 预警 / 过载）
-  const ldoSafe = Math.max(1, caps.ldoSafeMa);
-  const ratio = ldoCurrent / ldoSafe;
-  const thermalTier = ratio > 1 ? 'overload' : ratio > 0.8 ? 'warn' : 'safe';
-  const thermalLabel = thermalTier === 'overload' ? '过载' : thermalTier === 'warn' ? '预警' : '安全';
+  // ③ LDO 模型电流占用分级
+  const thermalTier = ldoCurrent > caps.ldoSafeMa ? 'overload' : ldoCurrent > caps.ldoSafeMa * 0.8 ? 'warn' : 'safe';
+  const thermalLabel = thermalTier === 'overload' ? '超限' : thermalTier === 'warn' ? '预警' : '预算内';
   const thermalLayer = `
     <g class="xray-thermal tier-${thermalTier}" data-thermal-tier="${thermalTier}">
       <circle cx="492" cy="316" r="38" class="thermal-halo"/>
@@ -508,34 +496,6 @@ function renderBoardSvg(
     })
     .join('');
 
-  const arcSvg = [...conflictPins]
-    .map((pin) => {
-      const coord = PIN_COORDS.get(pin);
-      if (!coord) return '';
-      return `
-        <g class="pin-arc" transform="translate(${coord.x}, ${coord.y})">
-          <circle r="17" class="arc-ring"/>
-          <circle r="14" class="arc-glow"/>
-          <path d="M0 -3 L-6 -15 L0 -14 L-4 -27 L6 -16 L1 -17 L7 -3" class="arc-bolt"/>
-          <path d="M2 2 L11 12 L5 12 L13 24 L2 16 L7 15 L0 4" class="arc-bolt arc-bolt-b"/>
-        </g>`;
-    })
-    .join('');
-
-  const smokeSvg =
-    phase === 'failed'
-      ? `<g class="smoke-layer">
-          ${[0, 1, 2, 3, 4]
-            .map(
-              (i) =>
-                `<circle cx="${468 + i * 28}" cy="112" r="${12 + (i % 3) * 4}" class="smoke-puff" style="animation-delay:${
-                  i * 0.24
-                }s"/>`,
-            )
-            .join('')}
-        </g>`
-      : '';
-
   const rfSvg = wifiOn
     ? `<g class="rf-ripples">
         <circle cx="540" cy="56" r="24" class="rf-ring"/>
@@ -545,7 +505,7 @@ function renderBoardSvg(
     : '';
 
   const ledClass = phase === 'ok' ? 'led-ok' : phase === 'failed' ? 'led-fail' : 'led-off';
-  const regClass = ldoHot && !extOn ? 'reg-heat is-hot' : extOn ? 'reg-heat is-cool' : 'reg-heat';
+  const regClass = ldoHot ? 'reg-heat is-hot' : extOn ? 'reg-heat is-cool' : 'reg-heat';
 
   const ticks: string[] = [];
   for (let i = 0; i <= 54; i++) {
@@ -652,7 +612,7 @@ function renderBoardSvg(
           <text x="91" y="192" class="rocker-symbol" text-anchor="middle">O</text>
           <circle cx="91" cy="175" r="4" class="rocker-indicator"/>
           <text x="91" y="246" class="deck-label" text-anchor="middle">POWER 电源</text>
-          <text x="91" y="260" class="deck-sublabel" text-anchor="middle">${state.switchOn ? 'ON · 已上电' : 'OFF · 断电接线'}</text>
+          <text x="91" y="260" class="deck-sublabel" text-anchor="middle">${state.switchOn ? (state.plugged ? 'ON · 模拟上电' : 'ON · 等待 USB') : 'OFF · 模拟断电'}</text>
         </g>
 
         <!-- Wi-Fi RF 拨码开关 -->
@@ -670,14 +630,14 @@ function renderBoardSvg(
           <rect x="148" y="170" width="124" height="56" rx="8" class="deck-module flash-module"/>
           <circle cx="167" cy="198" r="5.5" class="flash-led"/>
           <text x="182" y="194" class="deck-label">FLASH 烧录</text>
-          <text x="182" y="208" class="deck-sublabel">esptool 模拟</text>
+          <text x="182" y="208" class="deck-sublabel">模拟检查</text>
         </g>
 
         <!-- 外接 5V 模块 -->
         <g class="ext-module ${extOn ? 'is-on' : ''}" data-bench-action="ext5v" role="button" aria-label="切换外接 5V 供电">
           <rect x="48" y="300" width="224" height="132" rx="10" class="ext-housing"/>
           <text x="160" y="322" class="deck-label" text-anchor="middle">外接独立 5V 模块</text>
-          <text x="160" y="337" class="deck-sublabel" text-anchor="middle">${extOn ? 'ON · 独立供电 + 共地 GND' : 'OFF · 板载 USB 5V 供电'}</text>
+          <text x="160" y="337" class="deck-sublabel" text-anchor="middle">${extOn ? 'ON · 模拟外供 + 共地 GND' : 'OFF · 原供电配置'}</text>
           <circle cx="92" cy="376" r="11" class="ext-term"/>
           <text x="92" y="400" class="ext-term-label" text-anchor="middle">5V+</text>
           <circle cx="132" cy="376" r="11" class="ext-term"/>
@@ -790,10 +750,6 @@ function renderBoardSvg(
       <g class="wires-layer">${wiresSvg}</g>
       <g class="reroute-anim-layer">${animSvg}</g>
 
-      <!-- 电弧 / 烟雾 -->
-      <g class="arc-layer">${arcSvg}</g>
-      ${smokeSvg}
-
       ${
         extOn
           ? `<path d="M 132 376 C 220 444, 320 430, 398 390" class="ground-wire"/>
@@ -817,19 +773,19 @@ function renderSensors(config: HardwareProjectConfig, caps: BoardCapabilities): 
   return adcSignals
     .map((signal) => {
       const isAdc2 = caps.adc2Pins.includes(signal.assignedPin);
-      const dead = config.wifiEnabled && isAdc2;
-      const base = sensorBase(signal.signalId);
+      const isAdc1 = caps.adc1Pins.includes(signal.assignedPin);
+      const shared = config.wifiEnabled && isAdc2;
+      const channel = isAdc2 ? 'ADC2' : isAdc1 ? 'ADC1' : '无 ADC';
+      const status = shared ? '可能读不到' : isAdc2 ? 'Wi-Fi 已关' : isAdc1 ? '独立通道' : '不支持';
       return `
-        <div class="sensor-row${dead ? ' is-dead' : ''}" data-sensor="${escapeHtml(signal.signalId)}"
-             data-adc2="${isAdc2 ? '1' : '0'}" data-dead="${dead ? '1' : '0'}" data-base="${base}">
+        <div class="sensor-row${shared || (!isAdc1 && !isAdc2) ? ' is-dead' : ''}" data-sensor="${escapeHtml(signal.signalId)}"
+             data-adc2="${isAdc2 ? '1' : '0'}" data-dead="${shared ? '1' : '0'}">
           <div class="sensor-top">
             <span class="sensor-name">${escapeHtml(signal.signalId)} · ${escapeHtml(signal.peripheral)}</span>
-            <span class="sensor-pin">GPIO ${signal.assignedPin} · ${isAdc2 ? 'ADC2' : 'ADC1'}</span>
-            <span class="sensor-value" data-sensor-value>${dead ? '0.00' : base.toFixed(2)}</span>
-            <span class="sensor-unit">${dead ? '断流' : '%'}</span>
+            <span class="sensor-pin">GPIO ${signal.assignedPin} · ${channel}</span>
+            <span class="sensor-value" data-sensor-value>${status}</span>
           </div>
-          <div class="sensor-bar"><i data-sensor-bar style="width:${dead ? 0 : base}%"></i></div>
-          ${dead ? '<div class="sensor-dead-note">Wi-Fi 射频抢占 ADC2，采样归零断流</div>' : ''}
+          ${shared ? '<div class="sensor-dead-note">开启 Wi-Fi 后可能读不到传感器（ADC2 与 Wi-Fi 共享模拟通道，建议改用 ADC1）。</div>' : ''}
         </div>`;
     })
     .join('');
@@ -845,21 +801,16 @@ function renderBenchHtml(
   const wifiOn = config.wifiEnabled;
   const conflicts = result.preConflicts;
   const ldoCurrent = computeLdoPeakMa(config, caps);
-  const ldoHot = ldoCurrent > caps.ldoSafeMa;
-  const ldoOver = conflicts.some((item) => item.conflictType === 'LDO_OVERCURRENT');
+  const ldoMargin = caps.ldoSafeMa - ldoCurrent;
+  const ldoOver = ldoMargin < 0;
   const extOn = state.extPower5V;
   const muted = isMuted();
   const phaseLabel =
     phase === 'ok'
-      ? '自检通过 · 绿灯平稳'
+      ? '模拟自检 · 未检出冲突'
       : phase === 'failed'
-        ? `自检失败 · 检出 ${conflicts.length} 项冲突`
-        : '断电 · 接线中';
-  const temp = extOn
-    ? 38
-    : ldoHot
-      ? Math.min(108, Math.round(64 + (ldoCurrent - caps.ldoSafeMa) * 0.16))
-      : Math.round(41 + (ldoCurrent / Math.max(1, caps.ldoSafeMa)) * 6);
+        ? `模拟自检 · ${conflicts.length} 项冲突`
+        : '模拟断电 · 接线中';
 
   const wireItems = config.signals
     .map((signal, index) => {
@@ -890,14 +841,14 @@ function renderBenchHtml(
       data-ext-power="${extOn ? 'on' : 'off'}" data-muted="${muted ? 'on' : 'off'}" data-xray="${state.xray ? 'on' : 'off'}">
       <div class="bench-head">
         <div class="bench-title">
-          <span class="bench-title-main">ESP32 HARDWARE BENCH</span>
-          <span class="bench-title-sub">切割垫工作台 · 2D 矢量拟物 · 内核驱动状态机</span>
+          <span class="bench-title-main">ESP32 工作台 · 规则模拟（非实测）</span>
+          <span class="bench-title-sub">仅检查当前配置，不连接硬件或写入固件</span>
         </div>
         <div class="bench-head-right">
           <span class="bench-legend">
-            <span class="legend-item"><i class="legend-dot grade-green"></i>安全输出</span>
+            <span class="legend-item"><i class="legend-dot grade-green"></i>推荐输出</span>
             <span class="legend-item"><i class="legend-dot grade-amber"></i>受限/启动敏感</span>
-            <span class="legend-item"><i class="legend-dot grade-red"></i>绝对禁区</span>
+            <span class="legend-item"><i class="legend-dot grade-red"></i>Flash 保留</span>
           </span>
           <span class="bench-phase-badge phase-${phase}">${escapeHtml(phaseLabel)}</span>
         </div>
@@ -912,41 +863,41 @@ function renderBenchHtml(
           ${tray}
         </div>
         <div class="stage-console">
-          <div class="bench-meter${ldoHot && !extOn ? ' is-hot' : extOn ? ' is-cool' : ''}" data-ldo-meter>
+          <div class="bench-meter${ldoOver ? ' is-hot' : extOn ? ' is-cool' : ''}" data-ldo-meter>
             <div class="meter-head">
-              <span>3.3V LDO 供电拓扑</span>
-              <span class="meter-tag">${extOn ? '外部独立 5V + 共地' : ldoHot ? '过流告警' : '板载 LDO'}</span>
+              <span>3.3V LDO 电流预算</span>
+              <span class="meter-tag">${ldoOver ? '过流告警' : extOn ? '模拟外供' : '原配置'}</span>
             </div>
             <div class="meter-row">
-              <span>峰值电流</span>
-              <strong data-ldo-current>${ldoCurrent.toFixed(0)} / ${caps.ldoSafeMa} mA</strong>
+              <span>估算峰值 / 上限</span>
+              <strong data-ldo-current>${Number(ldoCurrent.toFixed(1))} / ${caps.ldoSafeMa} mA</strong>
             </div>
             <div class="meter-bar"><i style="width:${Math.min(100, (ldoCurrent / Math.max(1, caps.ldoSafeMa)) * 100).toFixed(1)}%"></i></div>
             <div class="meter-row">
-              <span>AMS1117 温度</span>
-              <strong data-reg-temp>${temp}°C</strong>
+              <span>模型电流余量</span>
+              <strong data-ldo-margin>${Number(ldoMargin.toFixed(1))} mA</strong>
             </div>
             ${
-              ldoOver && !extOn
-                ? '<div class="meter-alert">LDO 过流（LDO_OVERCURRENT），继续供电将热击穿。</div>'
+              ldoOver
+                ? `<div class="meter-alert">${extOn ? '模拟外供后，LDO 估算峰值仍超限' : 'LDO 估算峰值超限'}（LDO_OVERCURRENT），可能导致压降或复位。</div>`
                 : extOn
-                  ? '<div class="meter-ok">外部 5V 独立供电 + 共地已完成，热斑降温。</div>'
+                  ? '<div class="meter-ok">外供仅为模型假设，请核对外设供电电压、逻辑电平与共地。</div>'
                   : ''
             }
             <button class="btn bench-btn bench-btn-small" type="button" data-bench-action="ext5v">
-              ${extOn ? '恢复板载 3.3V LDO 供电' : '切到外部独立供电 + 共地'}
+              ${extOn ? '恢复原供电配置' : '模拟外接 5V 供电 + 共地'}
             </button>
           </div>
 
           <div class="bench-sensors">
-            <div class="meters-label">传感器实时读数（ADC）</div>
+            <div class="meters-label">ADC 通道状态 · 开启 Wi-Fi 后 ADC2 传感器可能读不到（技术详情：ADC2 与 Wi-Fi 共享）</div>
             ${renderSensors(config, caps)}
           </div>
 
           <div class="bench-terminal">
             <div class="terminal-bar">
               <span class="terminal-led"></span>
-              <span>ESP32 TERMINAL · COM3 · 115200 8N1</span>
+              <span>ESP32 模拟日志 · 不连接串口</span>
             </div>
             <pre class="terminal-body" data-terminal>${renderTerminal(state)}</pre>
           </div>
@@ -955,7 +906,6 @@ function renderBenchHtml(
     </section>`;
 }
 
-let sensorTimer: number | null = null;
 let activeCleanup: (() => void) | null = null;
 
 function clearActiveListeners(): void {
@@ -965,80 +915,33 @@ function clearActiveListeners(): void {
   }
 }
 
-function startSensorTimer(
-  root: HTMLElement,
-  config: HardwareProjectConfig,
-  caps: BoardCapabilities,
-): void {
-  if (sensorTimer !== null) {
-    window.clearInterval(sensorTimer);
-    sensorTimer = null;
-  }
-  const rows = [...root.querySelectorAll<HTMLElement>('[data-sensor]')];
-  if (rows.length === 0) return;
-  let tick = 0;
-  sensorTimer = window.setInterval(() => {
-    tick += 1;
-    for (const row of rows) {
-      const signalId = row.dataset.sensor ?? '';
-      const signal = config.signals.find((item) => item.signalId === signalId);
-      if (!signal) continue;
-      const dead = config.wifiEnabled && caps.adc2Pins.includes(signal.assignedPin);
-      const valueEl = row.querySelector<HTMLElement>('[data-sensor-value]');
-      const barEl = row.querySelector<HTMLElement>('[data-sensor-bar]');
-      if (dead) {
-        if (valueEl) valueEl.textContent = '0.00';
-        if (barEl) barEl.style.width = '0%';
-        continue;
-      }
-      const base = Number(row.dataset.base ?? '50');
-      const value = Math.max(5, Math.min(95, base + Math.sin(tick * 0.6 + base) * 1.4));
-      if (valueEl) valueEl.textContent = value.toFixed(2);
-      if (barEl) barEl.style.width = `${value.toFixed(1)}%`;
-    }
-  }, 520);
-}
-
 function runSelfTestLog(host: BenchHost, state: BenchState): void {
   const conflicts = host.getResult().preConflicts;
-  logLine(state, 'cmd', '> 上电自检 POST：读取 3.3V LDO / 启动模式 / GPIO 能力矩阵 ...');
-  if (conflicts.length === 0) {
-    logLine(state, 'ok', 'POST OK · 3.3V LDO 正常 · Strapping 启动电平正常 · 绿灯平稳');
-  } else {
-    const types = [...new Set(conflicts.map((item) => item.conflictType))].join(', ');
-    logLine(state, 'err', `POST FAIL · 内核检出 ${conflicts.length} 项引脚冲突：${types}`);
-    logLine(
-      state,
-      'err',
-      `受影响引脚：${[...new Set(conflicts.flatMap((item) => item.pins.map((pin) => `GPIO ${pin}`)))].join(
-        ', ',
-      )} · 电弧 / 冒烟`,
-    );
+  const effects: Record<ConflictType, string> = {
+    FLASH_PIN_FORBIDDEN: '占用 Flash 专用脚，可能导致无法启动或干扰读取（Flash SPI 禁区）',
+    INPUT_ONLY_OUTPUT: '接舵机/继电器不会动作（只读输入脚无输出驱动）',
+    STRAPPING_PIN: '上电电平异常可能导致无法启动或进不了下载模式（Strapping 启动敏感引脚）',
+    WIFI_ADC2_CONFLICT: '开启 Wi-Fi 后可能读不到传感器（ADC2 与 Wi-Fi 共享模拟通道）',
+    VOLTAGE_5V_BURN: '5V 输入可能倒灌损坏 GPIO，请先核对分压或电平转换',
+    PIN_DUPLICATE: '多路共用引脚，可能相互干扰',
+    PWM_TIMER_FREQ_COLLISION: '异频 PWM 抢占同一 Timer，可能导致输出异常（LEDC Timer 冲突）',
+    LDO_OVERCURRENT: '3.3V 稳压器估算负载超限，可能压降或复位',
+  };
+  logLine(state, 'cmd', `> 模拟自检 · ${conflicts.length} 项模型冲突，未测量实际电平或电流`);
+  for (const conflict of conflicts) {
+    const pins = conflict.pins.length ? `GPIO ${conflict.pins.join('/')}` : '供电';
+    logLine(state, 'err', `${pins} · ${effects[conflict.conflictType]}`);
   }
 }
 
 function handleFlash(host: BenchHost, state: BenchState): void {
   const result = host.getResult();
-  logLine(state, 'cmd', '> esptool.py --chip esp32 --port COM3 write_flash 0x10000 firmware.bin');
-  if (!state.plugged || !state.switchOn) {
-    logLine(state, 'err', 'esptool: 未检测到串口供电，请先插入 USB-C 并拨下 POWER 开关');
-    host.refresh();
-    return;
-  }
-  const strapping = result.preConflicts.find((item) => item.conflictType === 'STRAPPING_PIN');
+  logLine(state, 'cmd', '> 模拟烧录检查 · 未连接串口，未写入固件');
+  const strapping = result.preConflicts.find(item => item.conflictType === 'STRAPPING_PIN');
   if (strapping) {
-    logLine(state, 'info', 'Connecting........_____....._____....._____');
-    logLine(state, 'err', 'A fatal error occurred: Failed to connect to ESP32: Wrong boot mode detected');
-    logLine(
-      state,
-      'err',
-      `GPIO ${strapping.pins.join('/')} 被外设拉死（${strapping.signalIds.join(', ')}），Strapping 启动模式异常，无法进入下载模式`,
-    );
+    logLine(state, 'err', `GPIO ${strapping.pins.join('/')} 上电电平异常可能导致无法进入下载模式（Strapping 启动敏感引脚）。`);
   } else {
-    logLine(state, 'info', 'Connecting.....');
-    logLine(state, 'ok', 'Chip is ESP32-D0WD-V3 (revision 3) · Crystal is 40MHz');
-    logLine(state, 'ok', 'Writing at 0x00010000... (100%)');
-    logLine(state, 'ok', 'Hard resetting via RTS pin...');
+    logLine(state, 'info', '未检出启动敏感引脚冲突，不能据此判断烧录是否成功。');
   }
   host.refresh();
 }
@@ -1051,10 +954,10 @@ interface PinHint {
 }
 
 const STRAP_HUMAN: Record<number, string> = {
-  0: 'BOOT 按键脚：上电被拉低会直接进入下载模式，无法正常启动。',
-  2: '烧录 strapping 脚：下载时必须悬空/低电平，接外设容易导致烧录失败。',
-  12: 'MTDI strapping：上电拉高会把 Flash 电压切到 1.8V，直接启动失败。',
-  15: 'MTDO 启动日志脚：上电电平异常会导致启动日志乱码或反复重启。',
+  0: '接外设上电被拉低会直接进入下载模式，可能导致无法正常启动（BOOT 按键脚）。',
+  2: '接外设可能导致烧录失败，下载时需悬空或保持低电平（Download Boot strapping）。',
+  12: '接外设上电被拉高会切到 1.8V Flash 供电，可能导致无法启动（MTDI strapping）。',
+  15: '上电电平异常会导致启动日志乱码或反复重启（MTDO 启动日志脚）。',
 };
 
 export function describePin(pin: number, caps: BoardCapabilities): PinHint {
@@ -1077,30 +980,24 @@ export function describePin(pin: number, caps: BoardCapabilities): PinHint {
 
   let risk: string;
   if (isFlash) {
-    risk = 'Flash SPI 专用脚：接外设上电直接无法启动，严重时烧毁 Flash。';
+    risk = '接外设可能导致无法启动或读取失败（Flash SPI 专用脚）。';
   } else if (isStrap) {
-    risk = STRAP_HUMAN[pin] ?? caps.strappingPins[String(pin)] ?? '启动敏感脚，上电电平会改变启动模式。';
+    risk = STRAP_HUMAN[pin] ?? caps.strappingPins[String(pin)] ?? '接外设可能导致无法启动（启动敏感脚，上电电平会改变启动模式）。';
   } else if (isInputOnly) {
-    risk = '只读输入脚：没有输出驱动，接舵机/继电器不会动作；只能做 ADC1 或数字输入。';
+    risk = '接舵机/继电器不会动作（只读输入脚无输出驱动，可做 ADC1 或数字输入）。';
   } else if (isAdc2) {
-    risk = 'ADC2 通道：开启 Wi-Fi 后采样被射频抢占，读数会归零断流。';
+    risk = '开启 Wi-Fi 后可能读不到传感器（ADC2 与 Wi-Fi 共享模拟通道，采样可能失败）。';
   } else if (isSafe) {
-    risk = isAdc1
-      ? '推荐安全脚：PWM / I2C / 数字输出都稳妥，也可作 ADC1 模拟输入。'
-      : '推荐安全脚：PWM / I2C / 数字输出都稳妥，可放心接线。';
+    risk = `支持 PWM / I2C / 数字输出${isAdc1 ? '和 ADC1 模拟输入' : ''}，仍需核对复用、电平与负载。`;
   } else {
     risk = '可用但需核对复用功能与启动电平，避免与板载外设冲突。';
   }
-  const gradeLabel = grade === 'green' ? '安全' : grade === 'amber' ? '受限' : '禁区';
+  const gradeLabel = grade === 'green' ? '候选' : grade === 'amber' ? '受限' : '禁区';
   return { grade, gradeLabel, tags, risk };
 }
 
 export function mountWorkbench(root: HTMLElement, host: BenchHost, state: BenchState): void {
   clearActiveListeners();
-  if (sensorTimer !== null) {
-    window.clearInterval(sensorTimer);
-    sensorTimer = null;
-  }
   const config = host.getConfig();
   const caps = host.getCaps();
   const result = host.getResult();
@@ -1135,14 +1032,9 @@ export function mountWorkbench(root: HTMLElement, host: BenchHost, state: BenchS
     });
   }
 
-  if (phase === 'failed' && state.plugged && state.switchOn && (state.forceArc || prevPhase !== 'failed')) {
-    playArc();
-    state.forceArc = false;
-  } else {
-    state.forceArc = false;
+  if (phase === 'failed' && prevPhase !== 'failed') {
+    playSwitch(false);
   }
-
-  startSensorTimer(root, config, caps);
 
   // 人话避坑浮层：悬停 GPIO 立即弹出
   const tooltip = document.createElement('div');
@@ -1190,23 +1082,15 @@ export function mountWorkbench(root: HTMLElement, host: BenchHost, state: BenchS
   };
 
   const assignWire = (signalId: string, pin: number, grade: string): void => {
-    const powered = state.plugged && state.switchOn;
     state.selectedWire = null;
     playPlug(true);
     if (grade === 'red') {
-      logLine(
-        state,
-        'err',
-        `${powered ? '短路炸板！' : '明知故犯：'} ${signalId} 硬插绝对禁区 GPIO ${pin}（Flash SPI 禁区）${
-          powered ? '，电弧冒出、电容爆裂！' : '，上电将无法启动并冒烟'
-        }`,
-      );
-      if (powered) state.forceArc = true;
+      logLine(state, 'err', `${signalId} → GPIO ${pin}：占用 SPI Flash 引脚，可能干扰程序读取或启动。`);
     } else {
       logLine(
         state,
         'cmd',
-        `> 插针：${signalId} → GPIO ${pin}（${grade === 'green' ? '推荐安全脚' : '受限 / 启动敏感脚'}）`,
+        `> 模拟接线：${signalId} → GPIO ${pin}（${grade === 'green' ? '推荐输出脚' : '受限 / 启动敏感脚'}）`,
       );
     }
     host.assignSignalPin(signalId, pin);
@@ -1219,7 +1103,7 @@ export function mountWorkbench(root: HTMLElement, host: BenchHost, state: BenchS
       if (state.switchOn && state.plugged) {
         runSelfTestLog(host, state);
       } else if (!state.switchOn) {
-        logLine(state, 'info', 'POWER OFF · 已断电，可安全接线');
+        logLine(state, 'info', 'POWER OFF · 仅模拟断电，实际接线前须切断电源');
       } else {
         logLine(state, 'info', '电源开关 ON，但 USB-C 未插入，尚未上电');
       }
@@ -1244,9 +1128,9 @@ export function mountWorkbench(root: HTMLElement, host: BenchHost, state: BenchS
       const next = !config.wifiEnabled;
       playSwitch(next);
       if (next) {
-        logLine(state, 'cmd', '> Wi-Fi.begin() · 2.4GHz 射频开启，ADC2 被射频前端抢占');
+        logLine(state, 'cmd', '> Wi-Fi.begin() · 2.4GHz 射频开启：开启 Wi-Fi 后 ADC2 传感器可能读不到（技术详情：ADC2 被射频前端抢占）');
       } else {
-        logLine(state, 'info', 'Wi-Fi 已关闭 · ADC2 传感器读数恢复平稳');
+        logLine(state, 'info', '模拟关闭 Wi-Fi · ADC2 采样受限解除（ADC2 与 Wi-Fi 共享通道），未进行实测');
       }
       host.setWifiEnabled(next);
       return;
@@ -1262,7 +1146,7 @@ export function mountWorkbench(root: HTMLElement, host: BenchHost, state: BenchS
       const next = !state.extPower5V;
       playSwitch(next);
       if (next) {
-        logLine(state, 'ok', '拓扑切换：外部独立 5V 供电 + 共地 GND，AMS1117 LDO 热斑降温');
+        logLine(state, 'ok', '模拟外供 5V + 共地 · 已重新估算稳压器负载，须核对实际额定电压');
       } else {
         logLine(state, 'info', '拓扑恢复：板载 3.3V LDO 供电');
       }

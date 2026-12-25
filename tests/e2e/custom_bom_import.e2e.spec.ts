@@ -27,7 +27,7 @@ test.describe("PinConflict 预设 / 自定义导入 / 边界验收", () => {
     const diagnostics = trackDiagnostics(page);
     await openApp(page);
 
-    // 预设 1：五类隐性冲突 + 旧→新 Diff + 绿色状态
+    await page.locator('#scene-select').selectOption('preset_1');
     await openSourceFold(page);
     await expect(page.locator('.preset-btn[data-preset-id="preset_1"]')).toHaveClass(/is-active/);
     await expect(page.locator(".conflict-card")).toHaveCount(5);
@@ -38,9 +38,9 @@ test.describe("PinConflict 预设 / 自定义导入 / 边界验收", () => {
       "VOLTAGE_5V_BURN",
       "WIFI_ADC2_CONFLICT",
     ]);
-    await expect(page.locator(".status-banner")).toHaveClass(/is-ok/);
-    await expect(page.locator(".status-banner .status-title")).toHaveText("无冲突 · 已求解");
-    await expect(page.locator(".status-banner .badge")).toHaveText("绿色状态");
+    await expect(page.locator(".status-banner .verified-count")).toHaveText("0 项残余");
+    await expect(page.locator(".status-banner .risk-count")).toHaveText("5 项风险");
+    await expect(page.locator(".status-banner .status-sub")).toContainText("未修改实物");
     expect(await page.locator(".diff-row.is-changed").count()).toBeGreaterThan(0);
     await expect(page.locator(".fix-list")).toContainText("迁移至 EXT_5V：SERVO_PWM");
     await expect(page.locator(".fix-list")).toContainText("PIN_SONAR_ECHO 分压修正：5V → 3.3V");
@@ -68,14 +68,14 @@ test.describe("PinConflict 预设 / 自定义导入 / 边界验收", () => {
     await expect(pwmCard).toContainText("PWM Timer 频率冲突");
     await expect(pwmCard).toContainText("FAN_PWM=25000Hz");
     await expect(pwmCard).toContainText("BUZZER_PWM=2000Hz");
-    await expect(page.locator(".status-banner")).toHaveClass(/is-ok/);
+    await expect(page.locator(".status-banner .verified-count")).toHaveText("0 项残余");
 
     // 场景胶囊（顶栏）切换 -> 预设 3
     await page.locator("#scene-select").selectOption("preset_3");
     await waitSettled(page, 220);
     await expect(page.locator("#scene-select")).toHaveValue("preset_3");
     await expect(page.locator(".conflict-card")).toHaveCount(5);
-    await expect(page.locator(".status-banner")).toHaveClass(/is-ok/);
+    await expect(page.locator(".status-banner .verified-count")).toHaveText("0 项残余");
 
     // 导出 Tab：pins.h 与内核结果一致，可复制 / 下载
     await openTab(page, "export");
@@ -211,7 +211,7 @@ test.describe("PinConflict 预设 / 自定义导入 / 边界验收", () => {
       "PWM_TIMER_FREQ_COLLISION",
       "WIFI_ADC2_CONFLICT",
     ]);
-    await expect(page.locator(".status-banner")).toHaveClass(/is-ok/);
+    await expect(page.locator(".status-banner .verified-count")).toHaveText("0 项残余");
     await expectNoHorizontalOverflow(page, "自然语言编译诊断");
 
     await openTab(page, "export");
@@ -230,11 +230,11 @@ test.describe("PinConflict 预设 / 自定义导入 / 边界验收", () => {
     await waitSettled(page, 300);
     await expect(sourceFold.locator(".notes")).toContainText("本地词典：识别到 16 条信号");
     const banner = page.locator(".status-banner");
-    await expect(banner).toHaveClass(/is-bad/);
-    await expect(banner.locator(".status-title")).toHaveText("无可行解 · 约束不可满足");
+    await expect(banner.locator('.risk-column').nth(1)).toContainText('无解');
+    await expect(banner.locator('.verified-count')).toHaveCount(0);
     await expect(banner.locator(".status-sub")).toContainText("16 条信号");
     await expect(banner.locator(".status-sub")).toContainText("可用引脚仅 15 个");
-    await expect(banner.locator(".badge")).toHaveText("无可行解");
+    await expect(page.locator('[data-action="reroute"]')).toBeDisabled();
     const unsatBox = page.locator(".unsat-box");
     await expect(unsatBox).toContainText("冲突信号（16）");
     await expect(unsatBox).toContainText("FAN_PWM");
@@ -244,7 +244,8 @@ test.describe("PinConflict 预设 / 自定义导入 / 边界验收", () => {
     await expectNoHorizontalOverflow(page, "无解边界诊断");
 
     await openTab(page, "export");
-    await expect(page.locator("pre.code-block")).toContainText("求解失败，未生成 pins.h");
+    await expect(page.locator("pre.code-block")).toContainText("当前方案未通过导出校验");
+    await expect(page.locator('.export-row button:enabled')).toHaveCount(0);
     await expect(page.locator('[data-action="copy"]')).toBeDisabled();
     await expect(page.locator('[data-action="download"]')).toBeDisabled();
     await expectNoHorizontalOverflow(page, "无解边界导出");

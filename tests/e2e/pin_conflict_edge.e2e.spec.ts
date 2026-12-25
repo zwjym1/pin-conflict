@@ -96,8 +96,9 @@ test.describe("PinConflict AI 代码体检舱验收", () => {
     await fixedButton.click();
     await expect(fixedButton).toContainText("已复制");
     const fixed = (await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, "\n");
-    expect(fixed).toContain("PinConflict 安全修复版");
-    expect(fixed).toContain("已按 CSP 重路由输出替换下列引脚");
+    expect(fixed).toContain("PinConflict 候选代码 · 未经实物验证");
+    expect(fixed).toContain("仅改写 GPIO；PWM Timer 配置、接线和供电均需手动处理");
+    expect(fixed).toContain("模型假设");
     expect(fixed).toMatch(/const int RELAY_PIN = (?!6\b)\d+;/);
     expect(fixed).toMatch(/const int OLED_SDA = (?!12\b)\d+;/);
     expect(fixed).toContain("#include <WiFi.h>");
@@ -156,7 +157,7 @@ test.describe("PinConflict AI 代码体检舱验收", () => {
     await fixedButton.click();
     await expect(fixedButton).toContainText("已复制");
     const fixed = (await page.evaluate(() => navigator.clipboard.readText())).replace(/\r\n/g, "\n");
-    expect(fixed).toContain("# ===== PinConflict 安全修复版");
+    expect(fixed).toContain("# ===== PinConflict 候选代码 · 未经实物验证");
     expect(fixed).toContain("import network");
     expect(fixed).toMatch(/relay = Pin\((?!6\b)\d+, Pin\.OUT\)/);
     expect(fixed).toMatch(/led = Pin\((?!2\b)\d+, Pin\.OUT\)/);

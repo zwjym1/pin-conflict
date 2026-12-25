@@ -68,14 +68,14 @@ export interface CodePatchResult {
 }
 
 const CONFLICT_LABELS: Record<ConflictType, string> = {
-  FLASH_PIN_FORBIDDEN: 'Flash SPI 禁区',
-  INPUT_ONLY_OUTPUT: '只读输入引脚被输出占用',
-  STRAPPING_PIN: 'Strapping 启动引脚',
-  WIFI_ADC2_CONFLICT: 'Wi-Fi 与 ADC2 冲突',
-  VOLTAGE_5V_BURN: '5V 逻辑倒灌烧板',
-  PIN_DUPLICATE: '引脚重复占用',
-  PWM_TIMER_FREQ_COLLISION: 'PWM Timer 频率冲突',
-  LDO_OVERCURRENT: '3.3V LDO 过流',
+  FLASH_PIN_FORBIDDEN: '占用 Flash 专用脚，可能导致无法启动（Flash SPI 禁区）',
+  INPUT_ONLY_OUTPUT: '只读输入脚无法驱动输出，接外设不会动作',
+  STRAPPING_PIN: '上电电平可能导致无法启动（Strapping 启动敏感引脚）',
+  WIFI_ADC2_CONFLICT: '开启 Wi-Fi 后可能读不到传感器（ADC2 共享模拟通道）',
+  VOLTAGE_5V_BURN: '5V 逻辑可能倒灌烧板，需分压或电平转换',
+  PIN_DUPLICATE: '引脚重复占用，可能相互干扰',
+  PWM_TIMER_FREQ_COLLISION: '异频 PWM 抢占同一 Timer，输出可能异常（PWM Timer 频率冲突）',
+  LDO_OVERCURRENT: '3.3V 稳压器过流，可能复位或热保护',
 };
 
 const MODE_PRIORITY: Record<PinMode, number> = {
@@ -149,7 +149,7 @@ function detectLanguage(code: string): CodeLanguage {
 
 interface ScanContext {
   symbols: Map<string, SymbolInfo>;
-  observations: Map<number, Observation[]>;
+  observations: Map<string, Observation[]>;
   ledcFreqByChannel: Map<number, number>;
   servoVars: Set<string>;
   parseDiagnostics: CodeDiagnostic[];
@@ -177,17 +177,16 @@ function addObservation(
     }
     return;
   }
-  const list = ctx.observations.get(obs.pin) ?? [];
-  const existingIndex = list.findIndex((item) => item.mode === obs.mode);
-  if (existingIndex >= 0) {
-    // 同引脚同模式（如 pinMode + digitalWrite）保留首次出现的那条，合并符号信息
-    const existing = list[existingIndex];
-    if (!existing.symbol && obs.symbol) existing.symbol = obs.symbol;
-    if (existing.line === obs.line) existing.snippet = obs.snippet;
-    return;
-  }
+  // 同一符号的 pinMode 和驱动调用描述同一条线；不能按物理 GPIO 合并不同外设。
+  const role = obs.mode.startsWith('I2C_') ? obs.mode : '';
+  const baseKey = `${obs.pin}:${obs.symbol?.name ?? (obs.origin === 'Servo.attach' ? obs.pin : obs.sourceToken)}:${role}`;
+  const primary = ctx.observations.get(baseKey) ?? [];
+  const anotherServo = obs.origin === 'Servo.attach' && primary.some(item => item.origin === obs.origin && item.sourceToken !== obs.sourceToken);
+  const key = anotherServo ? `${baseKey}:${obs.sourceToken}` : baseKey;
+  const list = ctx.observations.get(key) ?? [];
+  if (list.some(item => item.mode === obs.mode && item.peripheral === obs.peripheral)) return;
   list.push(obs);
-  ctx.observations.set(obs.pin, list);
+  ctx.observations.set(key, list);
 }
 
 function scanSymbols(
@@ -207,22 +206,9 @@ function scanSymbols(
       }
     }
 
-    const constMatch = line.match(
-      /\b(?:const|constexpr)\s+(?:int|uint8_t|byte|uint16_t|uint32_t|gpio_num_t)\s+([A-Za-z_]\w*)\s*=\s*(\d+)\b/,
-    );
-    if (constMatch) {
-      const pin = Number(constMatch[2]);
-      if (pin >= 0 && pin <= 39) {
-        ctx.symbols.set(constMatch[1], { name: constMatch[1], pin, line: lineNo });
-      }
-    }
-
-    const plainIntMatch = line.match(/\b(?:int|uint8_t|byte)\s+([A-Za-z_]\w*)\s*=\s*(\d+)\s*;/);
-    if (!constMatch && plainIntMatch && /pin|led|relay|servo|buzzer|fan|sensor|adc|trig|echo|sda|scl|btn|button/i.test(plainIntMatch[1])) {
-      const pin = Number(plainIntMatch[2]);
-      if (pin >= 0 && pin <= 39) {
-        ctx.symbols.set(plainIntMatch[1], { name: plainIntMatch[1], pin, line: lineNo });
-      }
+    for (const match of line.matchAll(/\b(?:int|uint8_t|byte|uint16_t|uint32_t|gpio_num_t)\s+([A-Za-z_]\w*)\s*=\s*(?:GPIO_NUM_)?(\d+)\s*;/g)) {
+      const pin = Number(match[2]);
+      if (pin <= 39) ctx.symbols.set(match[1], { name: match[1], pin, line: lineNo });
     }
 
     const mpPinMatch = line.match(/\b([A-Za-z_]\w*)\s*=\s*(?:machine\.)?Pin\s*\(\s*(\d+)/);
@@ -249,8 +235,7 @@ function scanSymbols(
       ctx.ledcFreqByChannel.set(Number(ledcSetupMatch[1]), Number(ledcSetupMatch[2]));
     }
 
-    const servoDecl = line.match(/\bServo\s+([A-Za-z_]\w*)\s*;/);
-    if (servoDecl) {
+    for (const servoDecl of line.matchAll(/\bServo\s+([A-Za-z_]\w*)\s*;/g)) {
       ctx.servoVars.add(servoDecl[1]);
     }
   });
@@ -292,6 +277,15 @@ function scanUsageLines(
     if (line.length === 0) return;
     const snippet = rawLine.trim();
 
+    for (const call of line.matchAll(/\b(pinMode|digitalWrite|digitalRead|analogRead|ledcAttachPin|Pin)\s*\(\s*([^,)]*)/g)) {
+      const token = call[2].trim();
+      if (resolveToken(token, ctx.symbols)) continue;
+      ctx.parseDiagnostics.push({
+        line: lineNo, severity: 'warning', snippet, pin: null, conflictType: null, signalId: null,
+        message: `第 ${lineNo} 行 ${call[1]} 的 GPIO 参数「${token}」未解析，请明确指定引脚编号。`,
+      });
+    }
+
     // Wi-Fi 启动语句 / 模块导入
     if (
       /\bWiFi\.begin\s*\(|\bWiFi\.mode\s*\(|\bWiFi\.softAP\s*\(|#include\s*[<"]WiFi\.h[>"]|\bnetwork\.WLAN\s*\(|\bSTA_IF\b/.test(
@@ -302,10 +296,7 @@ function scanUsageLines(
     }
 
     // pinMode(pin, OUTPUT|INPUT)
-    const pinModeMatch = line.match(
-      new RegExp(`\\bpinMode\\s*\\(\\s*([^,]+?)\\s*,\\s*([A-Za-z0-9_]+)\\s*\\)`),
-    );
-    if (pinModeMatch) {
+    for (const pinModeMatch of line.matchAll(/\bpinMode\s*\(\s*([^,]+?)\s*,\s*([A-Za-z0-9_]+)\s*\)/g)) {
       const resolved = resolveToken(pinModeMatch[1], ctx.symbols);
       const modeToken = pinModeMatch[2].toUpperCase();
       if (resolved) {
@@ -328,8 +319,7 @@ function scanUsageLines(
     }
 
     // digitalWrite(pin, ...) / digitalRead(pin)
-    const digitalMatch = line.match(/\b(digitalWrite|digitalRead)\s*\(\s*([^,)]+)/);
-    if (digitalMatch) {
+    for (const digitalMatch of line.matchAll(/\b(digitalWrite|digitalRead)\s*\(\s*([^,)]+)/g)) {
       const resolved = resolveToken(digitalMatch[2], ctx.symbols);
       if (resolved) {
         const isRead = digitalMatch[1] === 'digitalRead';
@@ -351,8 +341,7 @@ function scanUsageLines(
     }
 
     // analogRead(pin) — 仅支持 ADC1/ADC2 通道的普通 GPIO 写法
-    const analogMatch = line.match(/\banalogRead\s*\(\s*([^)]+?)\s*\)/);
-    if (analogMatch) {
+    for (const analogMatch of line.matchAll(/\banalogRead\s*\(\s*([^)]+?)\s*\)/g)) {
       const rawToken = analogMatch[1].trim();
       // A0..A7 等板级别名无法确定 ESP32 GPIO，跳过
       if (!/^A\d+$/i.test(rawToken)) {
@@ -439,15 +428,14 @@ function scanUsageLines(
     }
 
     // Servo attach(pin)：变量名包含 servo 或已声明为 Servo 类型
-    const servoAttach = line.match(/\b([A-Za-z_]\w*)\.attach\s*\(\s*([^)]+?)\s*\)/i);
-    if (servoAttach) {
+    for (const servoAttach of line.matchAll(/\b([A-Za-z_]\w*)\.attach\s*\(\s*([^,)]+)/gi)) {
       const varName = servoAttach[1];
       const isServo = /servo/i.test(varName) || ctx.servoVars.has(varName);
       const resolved = isServo ? resolveToken(servoAttach[2], ctx.symbols) : null;
       if (resolved) {
         addObservation(
           ctx,
-          makeObs(resolved, 'PWM', lineNo, snippet, 'Servo.attach', 'SG90_Servo', 50, 0),
+          { ...makeObs(resolved, 'PWM', lineNo, snippet, 'Servo.attach', 'SG90_Servo', 50, 0), sourceToken: varName },
           totalLines,
           rawLine,
           seenOutOfRange,
@@ -458,7 +446,8 @@ function scanUsageLines(
     // MicroPython: Pin(4, Pin.OUT) / Pin(4, Pin.IN)
     const mpPinUse = line.match(/\bPin\s*\(\s*([^,)]+?)\s*(?:,\s*([^)]+?))?\s*\)/);
     if (mpPinUse) {
-      const resolved = resolveToken(mpPinUse[1], ctx.symbols);
+      const assignment = line.match(/\b([A-Za-z_]\w*)\s*=\s*(?:machine\.)?Pin\s*\(/);
+      const resolved = resolveToken(assignment?.[1] ?? mpPinUse[1], ctx.symbols);
       const modePart = (mpPinUse[2] ?? '').toUpperCase();
       if (resolved && (modePart.includes('OUT') || modePart.includes('IN'))) {
         if (modePart.includes('OUT')) {
@@ -583,11 +572,9 @@ export function analyzeGeneratedCode(code: string, caps: BoardCapabilities): Cod
   const signalsMapping: CodeSignalMapping[] = [];
   const signals: PeripheralPinReq[] = [];
 
-  const sortedPins = [...ctx.observations.keys()].sort((a, b) => a - b);
-  for (const pin of sortedPins) {
-    const list = ctx.observations.get(pin);
-    if (!list || list.length === 0) continue;
-    const best = pickBestObservation(list);
+  const observations = [...ctx.observations.values()].map(pickBestObservation).sort((a, b) => a.pin - b.pin);
+  for (const best of observations) {
+    const pin = best.pin;
     const baseName = (best.symbol?.name ?? `CODE_GPIO_${pin}`).replace(/[^A-Za-z0-9_]/g, '_');
     const macroBase = /^PIN_/i.test(baseName) ? baseName.toUpperCase() : `PIN_${baseName.toUpperCase()}`;
     const macroName = uniqueName(macroBase, usedMacros);
@@ -711,9 +698,188 @@ function maskNonCode(code: string, language: CodeLanguage): string {
   });
 }
 
+export function canExportScan(scan: CodeScanResult): boolean {
+  return rewriteSource(scan.source, scan) !== null;
+}
+
+export function scanTodos(scan: CodeScanResult): string[] {
+  const { reroute } = scan;
+  const todos = scan.diagnostics.filter(item => item.conflictType === null).map(item => item.message);
+  if (!canExportScan(scan)) {
+    todos.push('请核对未解析的引脚与剩余冲突，重新扫描后再调整接线。');
+    return todos;
+  }
+  todos.push('断电后逐路核对 GPIO 接线、实际逻辑电平、额定供电和峰值电流，源码不能确认这些参数。');
+  for (const signal of reroute.reroutedConfig.signals) {
+    const original = scan.signals.find(item => item.signalId === signal.signalId);
+    if (original && original.assignedPin !== signal.assignedPin) {
+      todos.push(`${signal.macroName}：手动改线 GPIO ${original.assignedPin} → GPIO ${signal.assignedPin}`);
+    }
+    if (signal.powerRail === 'EXT_5V') {
+      todos.push(`${signal.macroName}：先确认外设支持 5V，再接独立外部电源并与开发板共地。`);
+    }
+  }
+  for (const timer of reroute.pwmTimers) {
+    todos.push(`${timer.macroName}：手动配置 LEDC Timer ${timer.pwmTimer}，频率 ${timer.pwmFreqHz} Hz。`);
+  }
+  for (const fix of reroute.voltageDividerFixes) {
+    todos.push(`${fix.macroName}：核对分压或电平转换 ${fix.fromV} V → ${fix.toV} V。`);
+  }
+  return todos;
+}
+
+export interface ClosureChecklistItem {
+  key: string;
+  title: string;
+  detail: string;
+  handled: 'solver' | 'manual';
+  handledLabel: '求解器已处理' | '待实物核对';
+}
+
+/**
+ * 闭环最后一步：把物理待办逐项标明「求解器已处理」与「待实物核对」，
+ * 避免把候选源码误读为可直接烧录的成品。
+ */
+export function buildClosureChecklist(scan: CodeScanResult): ClosureChecklistItem[] {
+  const { reroute } = scan;
+  const finalSignals = reroute.unsat ? [] : reroute.reroutedConfig.signals;
+  const exportableScan = canExportScan(scan);
+  const unresolved = scan.diagnostics.filter((item) => item.conflictType === null);
+  const changed = scan.signals
+    .map((original) => {
+      const target = finalSignals.find((signal) => signal.signalId === original.signalId);
+      return target && target.assignedPin !== original.assignedPin ? { original, target } : null;
+    })
+    .filter((item): item is { original: CodeSignalMapping; target: PinRerouteResult['reroutedConfig']['signals'][number] } => item !== null);
+  const items: ClosureChecklistItem[] = [];
+
+  items.push({
+    key: 'pin-solve',
+    title: 'GPIO 冲突检出与候选重路由',
+    handled: 'solver',
+    handledLabel: '求解器已处理',
+    detail: reroute.unsat
+      ? `约束无解：${reroute.unsat.message}；未生成候选引脚，需人工调整外设或资源。`
+      : `按 8 类规则检查 ${scan.signals.length} 条信号，求解后残余冲突 ${reroute.postConflicts.length} 项；这是规则模拟结果，不是实物验证。`,
+  });
+
+  if (unresolved.length > 0) {
+    items.push({
+      key: 'unresolved',
+      title: '未解析引脚与静态诊断',
+      handled: 'manual',
+      handledLabel: '待实物核对',
+      detail: `${unresolved.map((item) => item.message).join('；')}。请人工核对动态参数、条件编译与无法静态定位的 GPIO。`,
+    });
+  }
+
+  items.push({
+    key: 'code-rewrite',
+    title: '候选源码改写（仅可定位 GPIO）',
+    handled: exportableScan ? 'solver' : 'manual',
+    handledLabel: exportableScan ? '求解器已处理' : '待实物核对',
+    detail: exportableScan
+      ? '只原地替换源码中可定位的 GPIO 数字与宏值；不生成可直接烧录的成品，也不改写 PWM 驱动、电平转换或供电电路。'
+      : '存在未解析引脚或残余冲突，未生成可安全改写的候选源码；请先修正源码或约束后重新扫描。',
+  });
+
+  items.push({
+    key: 'rewire',
+    title: '实物 GPIO 改线',
+    handled: 'manual',
+    handledLabel: '待实物核对',
+    detail: changed.length
+      ? changed
+          .map(({ original, target }) => `${target.macroName}（${original.signalId}）：GPIO ${original.assignedPin} → GPIO ${target.assignedPin}`)
+          .join('；')
+      : '候选 GPIO 与源码原值一致；仍请断电后逐路核对杜邦线确实插在候选引脚。',
+  });
+
+  items.push({
+    key: 'pwm-timer',
+    title: 'PWM / LEDC Timer 驱动配置',
+    handled: 'manual',
+    handledLabel: '待实物核对',
+    detail: reroute.pwmTimers.length
+      ? `${reroute.pwmTimers
+          .map((timer) => `${timer.macroName} → Timer ${timer.pwmTimer} @ ${timer.pwmFreqHz} Hz`)
+          .join('；')}；求解器只分配 Timer 编号，ledcSetup / ledcAttachPin 等驱动代码仍需手动配置。`
+      : '当前无 PWM 输出信号；若后续新增异频 PWM，必须占用不同 LEDC Timer（仅 4 个）。',
+  });
+
+  const extMacros = [...new Set(finalSignals.filter((signal) => signal.powerRail === 'EXT_5V').map((signal) => signal.macroName))];
+  items.push({
+    key: 'power-level',
+    title: '电平转换、供电与共地',
+    handled: 'manual',
+    handledLabel: '待实物核对',
+    detail: [
+      reroute.voltageDividerFixes.length
+        ? `分压/电平转换：${reroute.voltageDividerFixes
+            .map((fix) => `${fix.macroName} ${fix.fromV}V → ${fix.toV}V（${fix.suggestion}）`)
+            .join('；')}`
+        : '逐路确认外设输出不超过 3.3V 逻辑耐压，必要时加电平转换',
+      extMacros.length > 0
+        ? `外接供电：${extMacros.join('、')} 需先确认支持 5V，接独立电源并与开发板共地 GND`
+        : '核对供电轨、额定电压与峰值电流',
+    ].join('；') + '。',
+  });
+
+  items.push({
+    key: 'power-on',
+    title: '上电前自检',
+    handled: 'manual',
+    handledLabel: '待实物核对',
+    detail: '断电后检查接线、共地、极性与短路，并确认实体开发板型号与能力矩阵一致；工作台与候选源码均未经实物烧录验证。',
+  });
+
+  return items;
+}
+
+/**
+ * 求解结果摘要中的组合约束解释：直接展示本次真实生效的引脚/定时器/
+ * 模拟通道耦合约束，而不是只列节点数。
+ */
+export function describeCombinedConstraint(result: PinRerouteResult, caps: BoardCapabilities): string {
+  if (result.unsat) {
+    return `不可满足约束：需要 ${result.unsat.required} 项资源，仅 ${result.unsat.available} 项可用；已定位 ${result.unsat.signalIds.length} 条冲突信号与 ${result.unsat.constraintIds.length} 条约束，不输出部分解。`;
+  }
+  const signals = result.reroutedConfig.signals;
+  if (signals.length === 0) return '';
+  const pwm = signals.filter((signal) => signal.mode === 'PWM');
+  const freqs = [...new Set(pwm.map((signal) => signal.pwmFreqHz ?? 0))].sort((a, b) => a - b);
+  const stats = `求解器访问 ${result.solverStats.nodesVisited} 个节点、回溯 ${result.solverStats.backtracks} 次后残余 ${result.postConflicts.length} 项冲突。`;
+
+  if (freqs.length > 1) {
+    const groups = freqs
+      .map((freq) => {
+        const names = pwm.filter((signal) => (signal.pwmFreqHz ?? 0) === freq).map((signal) => signal.signalId);
+        return `${freq} Hz（${names.join('/')}）`;
+      })
+      .join(' 与 ');
+    const timers = pwm.map((signal) => `${signal.signalId}=Timer ${signal.pwmTimer ?? '-'}`).join('、');
+    return `异频 PWM 隔离：${groups} 频率不同，必须占用不同 LEDC Timer（芯片仅 4 个）；求解器分配 ${timers}。${stats}`;
+  }
+
+  const parts: string[] = [];
+  if (pwm.length > 0) {
+    const timers = [...new Set(pwm.map((signal) => signal.pwmTimer ?? '-'))].join('/');
+    parts.push(`${freqs[0]} Hz PWM ${pwm.length} 路同频可共用 LEDC Timer ${timers}，异频 PWM 必须占用不同 Timer（仅 4 个）`);
+  }
+  const adcSignals = signals.filter((signal) => signal.mode === 'ADC');
+  if (result.reroutedConfig.wifiEnabled && adcSignals.length > 0) {
+    parts.push(
+      `开启 Wi-Fi 时 ${adcSignals.map((signal) => signal.signalId).join('/')} 只能落入 ADC1（GPIO ${caps.adc1Pins.join(',')}），避开 ${caps.adc2Pins.length} 个 ADC2 引脚`,
+    );
+  }
+  parts.push(`全部 ${signals.length} 条信号 GPIO 互不重复，并避开 Flash 禁区与启动敏感脚`);
+  return `组合约束：${parts.join('；')}。${stats}`;
+}
+
 function rewriteSource(original: string, scan: CodeScanResult): string | null {
   const { reroute, signals, language } = scan;
-  if (original !== scan.source || !signals.length || !reroute.solved || reroute.unsat || reroute.postConflicts.length) return null;
+  if (original !== scan.source || !signals.length || !reroute.solved || reroute.unsat || reroute.postConflicts.length || !reroute.pinsHeader) return null;
+  if (scan.diagnostics.some(item => item.conflictType === null && item.severity !== 'info')) return null;
   const pins = new Map<number, number>();
   const final = new Map(reroute.reroutedConfig.signals.map(s => [s.signalId, s]));
   for (const signal of signals) {
@@ -899,7 +1065,7 @@ export function buildCodePatch(originalCode: string, scan: CodeScanResult): Code
   });
 
   const patchLines: PatchLine[] = [];
-  const diffLines: string[] = [];
+  const diffLines = ['PinConflict 候选补丁：仅改写 GPIO；请手动配置 PWM Timer，核对接线、实际电平和供电。', ''];
   const fileName = scan.language === 'micropython' ? 'main.py' : 'sketch.ino';
   const sortedChangeLineNos = [...changes.keys()].sort((a, b) => a - b);
 
@@ -938,7 +1104,7 @@ export function buildCodePatch(originalCode: string, scan: CodeScanResult): Code
   } else {
     const note =
       scan.conflicts.length === 0
-        ? '/* 代码未检出引脚冲突，无需改写业务代码；以下为推荐的安全引脚映射 */'
+        ? '/* 模型未检出引脚冲突，以下为候选映射，非硬件实测 */'
         : '/* 未能直接改写代码行，请参考下方 pins.h / pin map 手动替换 */';
     patchLines.push({ type: 'note', content: note });
     diffLines.push(note);
@@ -985,8 +1151,7 @@ function lineCommentPrefix(language: CodeLanguage): string {
 }
 
 /**
- * 一键复制修复后完整代码：按重路由后的引脚映射在原源码中原地替换引脚编号，
- * 并在文件头补齐分压 / 外接供电 / LEDC Timer 接线注释，复制即可直接烧录。
+ * 仅改写可定位的 GPIO，硬件操作与定时器配置作为待办写入注释。
  */
 export function buildFixedCode(originalCode: string, scan: CodeScanResult): string {
   const body = rewriteSource(originalCode, scan);
@@ -996,8 +1161,12 @@ export function buildFixedCode(originalCode: string, scan: CodeScanResult): stri
   const oldPinBySignal = new Map(scan.signals.map((mapping) => [mapping.signalId, mapping.assignedPin]));
 
   const header: string[] = [];
-  header.push(`${comment} ===== PinConflict 安全修复版 · 上电前请核对接线与供电 =====`);
-  header.push(`${comment} 已按 CSP 重路由输出替换下列引脚，禁止再改回原值：`);
+  header.push(`${comment} ===== PinConflict 候选代码 · 未经实物验证 =====`);
+  header.push(`${comment} 仅改写 GPIO；PWM Timer 配置、接线和供电均需手动处理。`);
+  header.push(`${comment} 3.3V、供电轨与电流为模型假设，请核对实际电平与负载。`);
+  header.push(`${comment} 闭环最后一步 · 求解器已处理：GPIO 冲突求解、可定位 GPIO 的原地改写与 Timer 编号建议。`);
+  header.push(`${comment} 闭环最后一步 · 待实物核对：PWM 驱动配置、电平转换/分压、外接电源与共地、实际接线与负载、上电前自检。`);
+  header.push(`${comment} 复制本文件不等于可直接烧录；仍需人工核对实物。`);
   for (const signal of reroutedSignals) {
     const oldPin = oldPinBySignal.get(signal.signalId);
     if (oldPin === undefined || oldPin === signal.assignedPin) continue;
@@ -1007,7 +1176,7 @@ export function buildFixedCode(originalCode: string, scan: CodeScanResult): stri
   }
   for (const fix of scan.reroute.voltageDividerFixes) {
     header.push(
-      `${comment} 分压：${fix.macroName} ${fix.fromV}V → ${fix.toV}V，必须串电阻分压（如 1kΩ + 2kΩ）后再接 ESP32`,
+      `${comment} 分压：${fix.macroName} ${fix.fromV}V → ${fix.toV}V，请根据实际信号方向、阻抗和电压核对分压或电平转换方案`,
     );
   }
   const extSignals = reroutedSignals.filter((signal) => signal.powerRail === 'EXT_5V');
@@ -1018,11 +1187,11 @@ export function buildFixedCode(originalCode: string, scan: CodeScanResult): stri
     notedExt.add(signal.macroName);
     if (migrated.has(signal.signalId)) {
       header.push(
-        `${comment} 外接供电：${signal.macroName} (${signal.signalId}) 已迁移至外部独立 5V（EXT_5V），务必与开发板共地 GND`,
+        `${comment} 外接供电：${signal.macroName} (${signal.signalId}) 建议外部独立供电（EXT_5V），确认额定电压后接线并与开发板共地 GND`,
       );
     } else {
       header.push(
-        `${comment} 外接供电：${signal.macroName} (${signal.signalId}) 使用外部 5V 供电，并与开发板共地 GND`,
+        `${comment} 外接供电：${signal.macroName} (${signal.signalId}) 模型按外部 5V 估算，请先确认额定电压和共地要求`,
       );
     }
   }
@@ -1045,6 +1214,7 @@ export function buildFixedCode(originalCode: string, scan: CodeScanResult): stri
 export function buildGuardrailPrompt(result: PinRerouteResult, caps: BoardCapabilities): string {
   const out: string[] = [];
   out.push('# ESP32 硬件护栏约束（PinConflict 自动生成）');
+  out.push('这是模型建议，不是运行时强制约束或实物验证。实际电平、负载、供电、接线和 Timer 配置须人工核对。');
   out.push('');
   out.push('你正在为 ESP32 编写/修改固件。必须严格遵守下方已锁定的引脚分配与硬件规则，不得擅自更换 GPIO。');
   out.push('');
@@ -1089,7 +1259,7 @@ export function buildGuardrailPrompt(result: PinRerouteResult, caps: BoardCapabi
     `- 电平耐压：GPIO 逻辑耐压 ${caps.logicMaxV}V；任何 5V 逻辑信号必须先用电阻分压（如 1kΩ + 2kΩ）降到 ${caps.logicMaxV}V。`,
   );
   out.push(
-    `- 供电能力：3.3V LDO 安全上限 ${caps.ldoSafeMa} mA（Wi-Fi TX 峰值 ${caps.wifiTxPeakMa} mA）；峰值电流 ≥150 mA 的外设（舵机/电机/继电器）必须走外部独立 5V 并与开发板共地 GND。`,
+    `- 供电能力：3.3V LDO 安全上限 ${caps.ldoSafeMa} mA（Wi-Fi TX 峰值 ${caps.wifiTxPeakMa} mA）；大电流外设应核对峰值和额定电压，按规格选择独立电源并与开发板共地，不得默认支持 5V。`,
   );
   out.push(
     '- PWM Timer：LEDC Timer 仅 0..3 共 4 个，不同频率的 PWM 必须使用互不相同的 Timer，同频可共用。',

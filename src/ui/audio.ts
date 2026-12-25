@@ -1,42 +1,58 @@
-/**
- * 100% 离线程序化音效：只用 Web Audio API 的振荡器 + 白噪声实时合成，不加载任何音频文件。
- * AudioContext 在首次用户手势后惰性创建；任何不支持/被拦截的环境静默降级为空操作。
- */
+/** 离线 Web Audio 合成。首次交互时创建音频上下文，不支持音频时不阻塞操作。 */
 let ctx: AudioContext | null = null;
 let muted = false;
+let effects: GainNode | null = null;
 let noiseBuffer: AudioBuffer | null = null;
+const nextCue = new Map<string, number>();
+
+let bgmEnabled = false;
+let music: { source: AudioBufferSourceNode; level: GainNode } | null = null;
+let score: Promise<AudioBuffer> | null = null;
+let fadeTimer: number | undefined;
 
 type AudioContextCtor = typeof AudioContext;
 
 function getContext(): AudioContext | null {
-  if (muted) return null;
   try {
-    if (!ctx) {
+    if (document.hidden) return null;
+    if (!ctx || ctx.state === 'closed') {
       const ctor: AudioContextCtor | undefined =
         window.AudioContext ??
         (window as unknown as { webkitAudioContext?: AudioContextCtor }).webkitAudioContext;
       if (!ctor) return null;
-      ctx = new ctor();
+      const c = new ctor();
+      effects = c.createGain();
+      effects.gain.value = muted ? 0 : 1;
+      effects.connect(c.destination);
+      nextCue.clear();
+      music = null;
+      ctx = c;
+      document.addEventListener('visibilitychange', onVisibilityChange);
     }
-    if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => undefined);
-    }
+    if (ctx.state === 'suspended') void ctx.resume().catch(() => undefined);
     return ctx;
   } catch {
     return null;
   }
 }
 
-function getNoise(ctxRef: AudioContext): AudioBuffer {
-  if (noiseBuffer && noiseBuffer.sampleRate === ctxRef.sampleRate) return noiseBuffer;
-  const length = Math.floor(ctxRef.sampleRate * 1.2);
-  const buffer = ctxRef.createBuffer(1, length, ctxRef.sampleRate);
+function getNoise(c: AudioContext): AudioBuffer {
+  if (noiseBuffer && noiseBuffer.sampleRate === c.sampleRate) return noiseBuffer;
+  const buffer = c.createBuffer(1, Math.ceil(c.sampleRate * 0.5), c.sampleRate);
   const data = buffer.getChannelData(0);
-  for (let i = 0; i < length; i++) {
-    data[i] = Math.random() * 2 - 1;
-  }
+  for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
   noiseBuffer = buffer;
   return buffer;
+}
+
+function envelope(c: AudioContext, start: number, duration: number, gain: number, attack: number): GainNode {
+  const amp = c.createGain();
+  amp.gain.setValueAtTime(0, start);
+  amp.gain.linearRampToValueAtTime(gain, start + attack);
+  amp.gain.exponentialRampToValueAtTime(0.0001, start + duration);
+  amp.gain.linearRampToValueAtTime(0, start + duration + 0.005);
+  amp.connect(effects!);
+  return amp;
 }
 
 interface ToneOptions {
@@ -49,131 +65,214 @@ interface ToneOptions {
   attack?: number;
 }
 
-function tone(ctxRef: AudioContext, opts: ToneOptions): void {
-  const osc = ctxRef.createOscillator();
-  const amp = ctxRef.createGain();
+function tone(c: AudioContext, opts: ToneOptions): void {
+  const osc = c.createOscillator();
   osc.type = opts.type ?? 'sine';
   osc.frequency.setValueAtTime(opts.freq, opts.start);
   if (opts.endFreq !== undefined) {
-    osc.frequency.exponentialRampToValueAtTime(Math.max(20, opts.endFreq), opts.start + opts.duration);
+    osc.frequency.exponentialRampToValueAtTime(opts.endFreq, opts.start + opts.duration);
   }
-  const attack = opts.attack ?? 0.004;
-  amp.gain.setValueAtTime(0.0001, opts.start);
-  amp.gain.exponentialRampToValueAtTime(Math.max(0.0002, opts.gain), opts.start + attack);
-  amp.gain.exponentialRampToValueAtTime(0.0001, opts.start + opts.duration);
-  osc.connect(amp).connect(ctxRef.destination);
+  osc.connect(envelope(c, opts.start, opts.duration, opts.gain, opts.attack ?? 0.004));
   osc.start(opts.start);
-  osc.stop(opts.start + opts.duration + 0.02);
+  osc.stop(opts.start + opts.duration + 0.01);
 }
 
-interface NoiseOptions {
-  start: number;
-  duration: number;
-  gain: number;
-  filterType?: BiquadFilterType;
-  filterFreq?: number;
-  q?: number;
+function noise(c: AudioContext, start: number, duration: number, gain: number, freq: number): void {
+  const src = c.createBufferSource();
+  src.buffer = getNoise(c);
+  const filter = c.createBiquadFilter();
+  filter.type = 'bandpass';
+  filter.frequency.value = freq;
+  filter.Q.value = 1.2;
+  src.connect(filter).connect(envelope(c, start, duration, gain, 0.0015));
+  src.start(start, Math.random() * 0.15);
+  src.stop(start + duration + 0.01);
 }
 
-function noise(ctxRef: AudioContext, opts: NoiseOptions): void {
-  const src = ctxRef.createBufferSource();
-  src.buffer = getNoise(ctxRef);
-  const filter = ctxRef.createBiquadFilter();
-  filter.type = opts.filterType ?? 'highpass';
-  filter.frequency.setValueAtTime(opts.filterFreq ?? 1800, opts.start);
-  filter.Q.value = opts.q ?? 0.8;
-  const amp = ctxRef.createGain();
-  amp.gain.setValueAtTime(opts.gain, opts.start);
-  amp.gain.exponentialRampToValueAtTime(0.0001, opts.start + opts.duration);
-  src.connect(filter).connect(amp).connect(ctxRef.destination);
-  src.start(opts.start);
-  src.stop(opts.start + opts.duration + 0.02);
-}
-
-function schedule(fn: (ctxRef: AudioContext, t: number) => void): void {
-  const ctxRef = getContext();
-  if (!ctxRef) return;
+function schedule(cue: string, gap: number, fn: (c: AudioContext, t: number) => void): void {
+  if (muted) return;
+  const c = getContext();
+  if (!c || c.currentTime < (nextCue.get(cue) ?? 0)) return;
   try {
-    fn(ctxRef, ctxRef.currentTime + 0.005);
+    nextCue.set(cue, c.currentTime + gap);
+    fn(c, c.currentTime + 0.005);
   } catch {
-    // 忽略音频调度失败，不影响主流程
+    // 音频调度失败不影响主流程。
   }
 }
 
-/** 1) 杜邦线插拔的塑料咔哒声 */
 export function playPlug(plugged: boolean): void {
-  schedule((c, t) => {
-    noise(c, { start: t, duration: 0.022, gain: 0.085, filterType: 'bandpass', filterFreq: plugged ? 2400 : 1700, q: 1.2 });
-    tone(c, { type: 'triangle', freq: plugged ? 1500 : 1050, endFreq: plugged ? 760 : 520, start: t, duration: 0.035, gain: 0.06 });
+  schedule('plug', 0.05, (c, t) => {
+    noise(c, t, 0.032, 0.062, plugged ? 2150 : 1450);
+    tone(c, { type: 'triangle', freq: plugged ? 960 : 690, endFreq: plugged ? 420 : 300, start: t, duration: 0.065, gain: 0.048 });
     if (plugged) {
-      noise(c, { start: t + 0.028, duration: 0.018, gain: 0.045, filterType: 'highpass', filterFreq: 3200 });
-      tone(c, { type: 'square', freq: 620, endFreq: 360, start: t + 0.028, duration: 0.03, gain: 0.025 });
+      noise(c, t + 0.026, 0.024, 0.035, 2900);
+      tone(c, { freq: 470, endFreq: 240, start: t + 0.026, duration: 0.07, gain: 0.035 });
     }
   });
 }
 
-/** 2) 拨动电源开关的机械脆响 */
 export function playSwitch(on: boolean): void {
-  schedule((c, t) => {
-    noise(c, { start: t, duration: 0.016, gain: 0.11, filterType: 'bandpass', filterFreq: 2000, q: 1.5 });
-    noise(c, { start: t + 0.052, duration: 0.02, gain: 0.085, filterType: 'bandpass', filterFreq: 1300, q: 1.1 });
-    tone(c, { type: 'triangle', freq: on ? 160 : 120, endFreq: on ? 78 : 60, start: t, duration: 0.055, gain: 0.075 });
-    tone(c, { type: 'square', freq: on ? 880 : 640, endFreq: 420, start: t + 0.05, duration: 0.03, gain: 0.02 });
+  schedule('switch', 0.075, (c, t) => {
+    noise(c, t, 0.023, 0.07, 1850);
+    noise(c, t + 0.044, 0.036, 0.05, 1150);
+    tone(c, { type: 'triangle', freq: on ? 210 : 165, endFreq: 85, start: t, duration: 0.09, gain: 0.065 });
+    tone(c, { freq: on ? 530 : 440, endFreq: on ? 660 : 290, start: t + 0.044, duration: 0.11, gain: 0.032 });
   });
 }
 
-/** 3) 短路电弧滋啦 + 电容爆裂闷响 */
 export function playArc(): void {
-  schedule((c, t) => {
-    // 电容爆裂闷响：低频快速衰减
-    tone(c, { type: 'sine', freq: 92, endFreq: 34, start: t, duration: 0.3, gain: 0.24, attack: 0.002 });
-    tone(c, { type: 'triangle', freq: 58, endFreq: 28, start: t + 0.01, duration: 0.34, gain: 0.12, attack: 0.002 });
-    // 电弧主噪声带
-    noise(c, { start: t, duration: 0.34, gain: 0.13, filterType: 'bandpass', filterFreq: 1350, q: 0.9 });
-    noise(c, { start: t, duration: 0.18, gain: 0.1, filterType: 'highpass', filterFreq: 3000 });
-    // 随机滋啦噼啪
-    for (let i = 0; i < 9; i++) {
-      const offset = t + 0.015 + Math.random() * 0.3;
-      noise(c, {
-        start: offset,
-        duration: 0.02 + Math.random() * 0.025,
-        gain: 0.05 + Math.random() * 0.06,
-        filterType: 'highpass',
-        filterFreq: 1800 + Math.random() * 2600,
-      });
+  schedule('arc', 0.36, (c, t) => {
+    tone(c, { freq: 128, endFreq: 46, start: t, duration: 0.32, gain: 0.12 });
+    noise(c, t, 0.31, 0.105, 1250);
+    for (let i = 0; i < 5; i++) {
+      const start = t + 0.015 + i * 0.047 + Math.random() * 0.022;
+      noise(c, start, 0.045, 0.055 - i * 0.008, 1850 + Math.random() * 1350);
       if (i % 2 === 0) {
-        tone(c, {
-          type: 'sawtooth',
-          freq: 1800 + Math.random() * 1400,
-          endFreq: 420 + Math.random() * 300,
-          start: offset,
-          duration: 0.028,
-          gain: 0.03,
-        });
+        tone(c, { type: 'triangle', freq: 1260 + Math.random() * 550, endFreq: 380, start, duration: 0.045, gain: 0.019 });
       }
     }
   });
 }
 
-/** 4) 一键避坑重连：单根线落针时播放一枚对应音阶，调用时刻与 landPulse 对齐 */
 export function playReroute(index = 0): void {
-  schedule((c, t) => {
-    const notes = [523.25, 587.33, 659.25, 783.99, 880.0, 1046.5];
+  schedule('reroute', 0.055, (c, t) => {
+    const notes = [392, 440, 523.25, 587.33, 659.25, 783.99];
     const freq = notes[index % notes.length];
-    tone(c, { type: 'triangle', freq, endFreq: freq, start: t, duration: 0.1, gain: 0.075, attack: 0.005 });
-    noise(c, { start: t, duration: 0.018, gain: 0.04, filterType: 'bandpass', filterFreq: 2200 + (index % notes.length) * 120, q: 1.5 });
+    tone(c, { freq, start: t, duration: 0.16, gain: 0.042 });
+    noise(c, t, 0.023, 0.027, 1450 + freq);
+  });
+}
+
+export function playScan(): void {
+  schedule('scan', 0.25, (c, t) => {
+    tone(c, { freq: 320, endFreq: 860, start: t, duration: 0.21, gain: 0.027, attack: 0.055 });
+    tone(c, { freq: 659.25, start: t + 0.14, duration: 0.14, gain: 0.022 });
+  });
+}
+
+export function playSolveComplete(): void {
+  schedule('solve', 0.45, (c, t) => {
+    [392, 523.25, 659.25].forEach((freq, i) => {
+      tone(c, { freq, start: t + i * 0.085, duration: 0.32 + i * 0.065, gain: 0.034, attack: 0.012 });
+    });
+  });
+}
+
+export function playCopy(ok = true): void {
+  schedule('copy', 0.16, (c, t) => {
+    tone(c, { freq: 523.25, start: t, duration: 0.09, gain: 0.029 });
+    tone(c, { freq: ok ? 783.99 : 349.23, start: t + 0.05, duration: 0.15, gain: 0.024 });
   });
 }
 
 export function setMuted(value: boolean): void {
   muted = value;
+  if (ctx && effects) effects.gain.setTargetAtTime(value ? 0 : 1, ctx.currentTime, 0.006);
 }
 
 export function isMuted(): boolean {
   return muted;
 }
 
+/** 首次开启时离线渲染一轮；提前铺入上一轮的尾音，跨循环边界保持连续。 */
+async function renderScore(): Promise<AudioBuffer> {
+  const rate = 22050;
+  const period = 48;
+  const c = new OfflineAudioContext(2, (period + 12) * rate, rate);
+  function voice(at: number, freq: number, pan: number, peak: number, attack: number, duration: number): void {
+    const osc = c.createOscillator();
+    const amp = c.createGain();
+    const stereo = c.createStereoPanner();
+    stereo.pan.value = pan;
+    osc.frequency.value = freq;
+    amp.gain.setValueAtTime(0, at);
+    amp.gain.linearRampToValueAtTime(peak, at + attack);
+    amp.gain.exponentialRampToValueAtTime(0.00001, at + duration - 0.1);
+    amp.gain.linearRampToValueAtTime(0, at + duration);
+    osc.connect(amp).connect(stereo).connect(c.destination);
+    osc.start(at);
+    osc.stop(at + duration);
+  }
+
+  const pads = [
+    [130.81, 196, 293.66], [110, 164.81, 261.63], [146.83, 220, 329.63], [98, 196, 293.66],
+    [110, 196, 261.63], [130.81, 164.81, 293.66], [146.83, 220, 261.63], [98, 196, 329.63],
+  ];
+  const glints = [440, 392, 0, 293.66, 523.25, 329.63, 0, 392];
+  for (let bar = 0; bar < pads.length + 2; bar++) {
+    const i = bar % pads.length;
+    const t = bar * 6;
+    pads[i].forEach((freq, j) => {
+      const pan = [0, -0.48, 0.48][j];
+      voice(t + j * 0.34, freq, pan, 0.014 - j * 0.002, 3.9, 11);
+      voice(t + j * 0.34 + 0.23, freq * 1.002, -pan, 0.005, 4.4, 10.8);
+    });
+    if (glints[i]) {
+      const pan = i % 2 ? -0.52 : 0.52;
+      const at = t + 1.8 + (i % 3) * 0.74;
+      voice(at, glints[i], pan, 0.006, 0.22, 4.9);
+      voice(at + 0.59, glints[i], -pan, 0.002, 0.32, 5.8);
+    }
+  }
+  return c.startRendering();
+}
+
+async function startMusic(c: AudioContext): Promise<void> {
+  try {
+    score ??= renderScore();
+    const buffer = await score;
+    if (!bgmEnabled || document.hidden || c !== ctx || music) return;
+    const source = c.createBufferSource();
+    const level = c.createGain();
+    source.buffer = buffer;
+    source.loop = true;
+    source.loopStart = 12;
+    source.loopEnd = buffer.duration;
+    level.gain.value = 0;
+    source.connect(level).connect(c.destination);
+    source.start(0, source.loopStart);
+    music = { source, level };
+    level.gain.setTargetAtTime(1, c.currentTime, 0.55);
+  } catch {
+    score = null;
+  }
+}
+
+export function setBgmEnabled(value: boolean): void {
+  bgmEnabled = value;
+  window.clearTimeout(fadeTimer);
+  if (value) {
+    const c = getContext();
+    if (!c) return;
+    if (music) music.level.gain.setTargetAtTime(1, c.currentTime, 0.55);
+    else void startMusic(c);
+  } else if (ctx && music) {
+    music.level.gain.setTargetAtTime(0, ctx.currentTime, 0.085);
+    fadeTimer = window.setTimeout(() => {
+      if (!music || bgmEnabled) return;
+      music.source.stop();
+      music.level.disconnect();
+      music = null;
+    }, 550);
+  }
+}
+
+export function isBgmEnabled(): boolean {
+  return bgmEnabled;
+}
+
+function onVisibilityChange(): void {
+  if (!ctx) return;
+  if (document.hidden) {
+    void ctx.suspend().catch(() => undefined);
+  } else {
+    void ctx.resume().catch(() => undefined);
+    if (bgmEnabled && !music) void startMusic(ctx);
+  }
+}
+
 /** 需要由用户手势触发一次，确保浏览器允许音频播放 */
 export function unlockAudio(): void {
-  getContext();
+  if (!muted || bgmEnabled) getContext();
 }
